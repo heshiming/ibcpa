@@ -130,6 +130,7 @@ function _ibcp_is_running {
 
 function _maintenance_cycle {
     _info "• entered maintenance cycle\n"
+    sleep 2
     while true; do
         if ! _ibcp_is_running "$IBG_PID"; then
             _info "• IB Client Portal is no longer running, will restart ...\n"
