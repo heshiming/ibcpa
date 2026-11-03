@@ -166,20 +166,29 @@ function _maintenance_cycle {
 }
 
 
+function _write_conf_text {
+    if printf '%s\n' "$2" >"$1" 2>/dev/null; then
+        return 0
+    fi
+    printf '%s\n' "$2" | sudo tee "$1" >/dev/null 2>&1
+}
+
+
 function _generate_ibcp_conf {
-    # run.sh hands the gateway "--conf ../ARG" and the gateway resolves that
-    # against its own dir, so the argument must stay inside $IBCP_DIR.
     case "$IBCP_CONF_PATH" in
-        "$IBCP_DIR"/*)
-            IBCP_CONF_ABS="$IBCP_CONF_PATH"
-            IBCP_CONF_ARG="${IBCP_CONF_PATH#"$IBCP_DIR"/}" ;;
-        /*)
-            _err "  config path $IBCP_CONF_PATH must be inside $IBCP_DIR\n"
-            return 1 ;;
-        *)
-            IBCP_CONF_ABS="$IBCP_DIR/$IBCP_CONF_PATH"
-            IBCP_CONF_ARG="$IBCP_CONF_PATH" ;;
+        /*)  IBCP_CONF_ABS="$IBCP_CONF_PATH" ;;
+        *)   IBCP_CONF_ABS="$IBCP_DIR/$IBCP_CONF_PATH" ;;
     esac
+
+    # The gateway only reads a real file inside its own tree: bin/run.sh turns
+    # the argument into "--conf ../ARG", and anything outside $IBCP_DIR (or a
+    # symlink to it) fails to load. Keep a loadable copy when asked for a config
+    # elsewhere.
+    IBCP_GATEWAY_CONF="$IBCP_DIR/root/$IBCP_CONF_NAME"
+    case "$IBCP_CONF_ABS" in
+        "$IBCP_DIR"/*) IBCP_GATEWAY_CONF="$IBCP_CONF_ABS" ;;
+    esac
+    IBCP_CONF_ARG="${IBCP_GATEWAY_CONF#"$IBCP_DIR"/}"
 
     local _conf=''
     _conf="$(cat <<EOF
@@ -214,23 +223,39 @@ function _generate_ibcp_conf {
 EOF
 )"
 
-    local _on_disk=''
-    if [ -f "$IBCP_CONF_ABS" ]; then
-        _on_disk=$(<"$IBCP_CONF_ABS")
+    local -a _conf_files=("$IBCP_CONF_ABS")
+    if [ "$IBCP_GATEWAY_CONF" != "$IBCP_CONF_ABS" ]; then
+        _conf_files+=("$IBCP_GATEWAY_CONF")
     fi
 
-    if [ "$_conf" = "$_on_disk" ]; then
-        _info "  config at $IBCP_CONF_ABS is up to date (listenPort $IBCP_LISTEN_PORT)\n"
+    local _file=''
+    local _text=''
+    local _changed=''
+    for _file in "${_conf_files[@]}"; do
+        _text=''
+        if [ -f "$_file" ]; then
+            _text=$(<"$_file")
+        fi
+        if [ "$_text" != "$_conf" ]; then
+            _changed=true
+        fi
+    done
+
+    if [ -z "$_changed" ]; then
+        _info "  config at ${_conf_files[*]} is up to date (listenPort $IBCP_LISTEN_PORT)\n"
         return 0
     fi
 
-    if ! printf '%s\n' "$_conf" >"$IBCP_CONF_ABS" 2>/dev/null; then
-        if ! printf '%s\n' "$_conf" | sudo tee "$IBCP_CONF_ABS" >/dev/null 2>&1; then
-            _err "  unable to write config to $IBCP_CONF_ABS\n"
+    for _file in "${_conf_files[@]}"; do
+        if ! _write_conf_text "$_file" "$_conf"; then
+            _err "  unable to write config to $_file\n"
             return 1
         fi
+    done
+    _succeeded "  wrote config to ${_conf_files[*]} (listenPort $IBCP_LISTEN_PORT)\n"
+    if [ "${#_conf_files[@]}" -gt 1 ]; then
+        _info "  the gateway reads $IBCP_GATEWAY_CONF\n"
     fi
-    _succeeded "  wrote config to $IBCP_CONF_ABS (listenPort $IBCP_LISTEN_PORT)\n"
     return 0
 }
 

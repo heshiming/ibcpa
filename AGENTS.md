@@ -8,8 +8,8 @@ the signal; every file is committed mode 755, so the exec bit means nothing).
 No Dockerfile, CI, tests, or dependency manifest lives here. The IBCP install is
 external: `$IBCP_DIR` (default `/home/ibcp`) must already contain `bin/run.sh`.
 The gateway config is rendered at startup by `_generate_ibcp_conf` into
-`$IBCP_CONF_PATH` (default `root/ibcpa.conf.yaml`, relative to `$IBCP_DIR`), so
-the bundled `root/conf.ibcpa.yaml` is unused.
+`$IBCP_CONF_PATH` (default `/tmp/ibcpa.conf.yaml`), plus a copy the gateway can
+load inside `$IBCP_DIR`, so the bundled `root/conf.ibcpa.yaml` is unused.
 
 ## Commands
 
@@ -52,12 +52,13 @@ starting. Login is a POST to `/v1/api/online-session/formlogin`.
   set across a gateway restart on purpose.
 - Body-less POSTs need `Content-Length: 0`, otherwise IB's edge answers 411, and
   `GET /` needs `-L` to reach the login page behind the 302.
-- `$IBCP_CONF_PATH` must stay inside `$IBCP_DIR`: `bin/run.sh` forwards
-  `--conf ../$1` and the gateway resolves it against the install dir, so a path
-  outside that tree fails at startup with `IOException: Stream closed`.
-  `_generate_ibcp_conf` derives `IBCP_CONF_ABS` (on disk) and `IBCP_CONF_ARG`
-  (for `run.sh`), and rewrites only when the rendered text differs, where
-  `$(<file)` ignores trailing blank lines.
+- The gateway only loads a real config file inside `$IBCP_DIR`: `bin/run.sh`
+  forwards `--conf ../$1`, and a path outside that tree, or a symlink to one,
+  dies at startup with `IOException: Stream closed`. So `_generate_ibcp_conf`
+  renders to `IBCP_CONF_ABS` wherever it is and, when that is outside the tree,
+  keeps a loadable copy at `$IBCP_DIR/root/$IBCP_CONF_NAME` and hands that to
+  `run.sh` as `IBCP_CONF_ARG`. Files are rewritten only when the rendered text
+  differs, where `$(<file)` ignores trailing blank lines.
 - Supervision is pid-only: `_maintenance_cycle` returns 1 once `IBG_PID` is gone
   and `_run_ibcp` restarts the gateway. A wedged but living JVM goes unnoticed.
 - `_info`/`_succeeded`/`_err` use `printf '%b'`, so call sites pass their own
