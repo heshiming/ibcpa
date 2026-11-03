@@ -1,18 +1,192 @@
+G_RESPONSE=''
+G_LOGIN_OK=''
+G_LOGIN_FAILED=''
+
+
+function _ibcp_request {
+    local _method="$1"
+    local _path="$2"
+    shift 2
+
+    local -a _args=(
+        -sL --max-time "$IBCP_CURL_TIMEOUT"
+        -b "$IBCP_COOKIE_JAR" -c "$IBCP_COOKIE_JAR"
+        -o "$G_RESPONSE" -w '%{http_code}'
+        -X "$_method"
+    )
+    if [ $# -gt 0 ]; then
+        _args+=(-G)
+    fi
+    if [ "$_method" != GET ]; then
+        # The edge in front of the remote host answers 411 Length Required
+        # unless a body-less POST says so explicitly.
+        _args+=(-H "Content-Length: 0")
+    fi
+
+    curl "${_args[@]}" "$IBCP_URL$_path" "$@"
+}
+
+
+function _ibcp_login_type_value {
+    case "$1" in
+        "Live Trading")  echo 1 ;;
+        "Paper Trading") echo 2 ;;
+        "")              echo '' ;;
+        *)               return 1 ;;
+    esac
+}
+
+
+function _check_login_args {
+    local _ret=0
+    if [ -z "$IB_USERNAME" ] || [ -z "$IB_PASSWORD" ]; then
+        _err "• IB_USERNAME and IB_PASSWORD are required to log in automatically.\n"
+        _err "• the gateway will start, but you have to log in through a browser.\n"
+        _ret=1
+    fi
+    if ! _ibcp_login_type_value "$IB_LOGINTYPE" >/dev/null; then
+        _err "• IB_LOGINTYPE must be exactly \"Live Trading\" or \"Paper Trading\" (got: $IB_LOGINTYPE).\n"
+        _ret=1
+    fi
+    return $_ret
+}
+
+
+function _ibcp_login_needed {
+    # http://localhost:PORT/ serves IB's SSO login page while no session
+    # exists; the authenticated portal page carries a different title.
+    local _code=''
+    _code=$(_ibcp_request GET /)
+    if [ "$_code" = 200 ] && grep -qE '<title>Login</title>|loginformWrapper' "$G_RESPONSE"; then
+        return 0
+    fi
+
+    _code=$(_ibcp_request GET /v1/api/online-session/state)
+    if [ "$_code" = 401 ]; then
+        return 0
+    elif [ "$_code" = 200 ]; then
+        return 1
+    fi
+    return 2
+}
+
+
+function _login_ibcp {
+    local _login_type=''
+    _login_type=$(_ibcp_login_type_value "$IB_LOGINTYPE")
+    if [ $? -ne 0 ]; then
+        _err "• IB_LOGINTYPE must be exactly \"Live Trading\" or \"Paper Trading\" (got: $IB_LOGINTYPE).\n"
+        G_LOGIN_FAILED=true
+        return 1
+    fi
+
+    local -a _credentials=(
+        --data-urlencode "user=$IB_USERNAME"
+        --data-urlencode "password=$IB_PASSWORD"
+    )
+    if [ -n "$_login_type" ]; then
+        _credentials+=(--data-urlencode "login_type=$_login_type")
+    fi
+
+    _info "• logging in as $IB_USERNAME (login type: ${IB_LOGINTYPE:-not specified}) ...\n"
+
+    local _code=''
+    _code=$(_ibcp_request POST /v1/api/online-session/formlogin "${_credentials[@]}")
+    local _body=$(<"$G_RESPONSE")
+
+    case "$_code" in
+        200|201|204)
+            if printf '%s' "$_body" | grep -qiE 'pending2fa|second.?factor'; then
+                _err "• login needs a second factor, which this manager cannot supply:\n"
+                _err "  $_body\n"
+                G_LOGIN_FAILED=true
+                return 1
+            fi
+            _succeeded "• login accepted, waiting for the session to settle ...\n"
+            G_LOGIN_WAIT="$IBCP_LOGIN_POLL_INTERVAL"
+            return 0 ;;
+        401|403)
+            _err "• login was rejected for $IB_USERNAME (HTTP $_code): $_body\n"
+            _err "• not retrying for $IBCP_LOGIN_RETRY_INTERVAL s to avoid locking the account.\n"
+            G_LOGIN_FAILED=true
+            return 1 ;;
+    esac
+
+    _err "• login attempt failed (HTTP $_code): $_body\n"
+    G_LOGIN_WAIT="$IBCP_SESSION_POLL_INTERVAL"
+    return 1
+}
+
+
+function _ibcp_is_running {
+    local _state=''
+    _state=$(ps -p "$1" -o state= 2>/dev/null | tr -d '[:space:]')
+    case "$_state" in
+        ""|Z*) return 1 ;;
+    esac
+    return 0
+}
+
+
 function _maintenance_cycle {
     _info "• entered maintenance cycle\n"
     while true; do
-        sleep 5
+        if ! _ibcp_is_running "$IBG_PID"; then
+            _info "• IB Client Portal is no longer running, will restart ...\n"
+            return 1
+        fi
+
+        if [ "$G_LOGIN_FAILED" != true ]; then
+            _ibcp_login_needed
+            case $? in
+                0)
+                    if [ "$G_LOGIN_OK" = true ]; then
+                        _info "• the session expired, logging in again ...\n"
+                    fi
+                    G_LOGIN_OK=''
+                    _login_ibcp ;;
+                1)
+                    if [ "$G_LOGIN_OK" != true ]; then
+                        _succeeded "• session is authenticated, gateway is ready at $IBCP_URL\n"
+                        G_LOGIN_OK=true
+                    fi ;;
+                *)
+                    _info "• gateway is not answering at $IBCP_URL yet ...\n" ;;
+            esac
+        fi
+
+        if [ "$G_LOGIN_OK" = true ]; then
+            sleep "$IBCP_SESSION_POLL_INTERVAL"
+        elif [ "$G_LOGIN_FAILED" = true ]; then
+            sleep "$IBCP_LOGIN_RETRY_INTERVAL"
+        else
+            sleep "${G_LOGIN_WAIT:-$IBCP_LOGIN_POLL_INTERVAL}"
+        fi
     done
 }
 
 
 function _generate_ibcp_conf {
+    # run.sh hands the gateway "--conf ../ARG" and the gateway resolves that
+    # against its own dir, so the argument must stay inside $IBCP_DIR.
+    case "$IBCP_CONF_PATH" in
+        "$IBCP_DIR"/*)
+            IBCP_CONF_ABS="$IBCP_CONF_PATH"
+            IBCP_CONF_ARG="${IBCP_CONF_PATH#"$IBCP_DIR"/}" ;;
+        /*)
+            _err "  config path $IBCP_CONF_PATH must be inside $IBCP_DIR\n"
+            return 1 ;;
+        *)
+            IBCP_CONF_ABS="$IBCP_DIR/$IBCP_CONF_PATH"
+            IBCP_CONF_ARG="$IBCP_CONF_PATH" ;;
+    esac
+
     local _conf=''
     _conf="$(cat <<EOF
     ip2loc: "US"
     proxyRemoteSsl: true
     proxyRemoteHost: "https://api.ibkr.com"
-    listenPort: $IB_LISTEN_PORT
+    listenPort: $IBCP_LISTEN_PORT
     listenSsl: false
     ccp: false
     svcEnvironment: "v1"
@@ -41,20 +215,22 @@ EOF
 )"
 
     local _on_disk=''
-    if [ -f "$IBCP_CONF_PATH" ]; then
-        _on_disk=$(<"$IBCP_CONF_PATH")
+    if [ -f "$IBCP_CONF_ABS" ]; then
+        _on_disk=$(<"$IBCP_CONF_ABS")
     fi
 
     if [ "$_conf" = "$_on_disk" ]; then
-        _info "  config at $IBCP_CONF_PATH is up to date (listenPort $IB_LISTEN_PORT)\n"
+        _info "  config at $IBCP_CONF_ABS is up to date (listenPort $IBCP_LISTEN_PORT)\n"
         return 0
     fi
 
-    if ! printf '%s\n' "$_conf" >"$IBCP_CONF_PATH"; then
-        _err "  unable to write config to $IBCP_CONF_PATH\n"
-        return 1
+    if ! printf '%s\n' "$_conf" >"$IBCP_CONF_ABS" 2>/dev/null; then
+        if ! printf '%s\n' "$_conf" | sudo tee "$IBCP_CONF_ABS" >/dev/null 2>&1; then
+            _err "  unable to write config to $IBCP_CONF_ABS\n"
+            return 1
+        fi
     fi
-    _succeeded "  wrote config to $IBCP_CONF_PATH (listenPort $IB_LISTEN_PORT)\n"
+    _succeeded "  wrote config to $IBCP_CONF_ABS (listenPort $IBCP_LISTEN_PORT)\n"
     return 0
 }
 
@@ -66,9 +242,14 @@ MSG="---------------------------------------------------
 "
     _info "$MSG"
 
+    if ! _check_login_args; then
+        G_LOGIN_FAILED=true
+    fi
+
     _generate_ibcp_conf || return 1
 
-    IBCP_ARGS="$IBCP_CONF_PATH"
+    IBCP_ARGS="$IBCP_CONF_ARG"
+    G_RESPONSE=$(mktemp)
 
     while true; do
         cd "$IBCP_DIR"
@@ -76,8 +257,6 @@ MSG="---------------------------------------------------
         IBG_PID=$!
         _info "  pid: $IBG_PID\n"
 
-        while true; do
-            _maintenance_cycle
-        done
+        _maintenance_cycle
     done
 }
