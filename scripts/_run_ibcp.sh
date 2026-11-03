@@ -128,6 +128,47 @@ function _ibcp_is_running {
 }
 
 
+function _kill_ibcp {
+    if [ -z "$IBG_PID" ]; then
+        return 0
+    fi
+
+    if ! _ibcp_is_running "$IBG_PID"; then
+        IBG_PID=''
+        return 0
+    fi
+
+    _info "• stopping IB Client Portal (pid $IBG_PID) ...\n"
+    _kill_process_tree "$IBG_PID" TERM
+
+    local _waited=0
+    while _ibcp_is_running "$IBG_PID" && [ $_waited -lt 10 ]; do
+        sleep 1
+        _waited=$((_waited + 1))
+    done
+    if _ibcp_is_running "$IBG_PID"; then
+        _kill_process_tree "$IBG_PID" KILL
+    fi
+
+    IBG_PID=''
+}
+
+
+function _cleanup_ibcp {
+    trap - INT TERM HUP EXIT
+    _kill_ibcp
+    if [ -n "$G_RESPONSE" ]; then
+        rm -f "$G_RESPONSE"
+    fi
+}
+
+
+function _shutdown_ibcp {
+    _cleanup_ibcp
+    exit 130
+}
+
+
 function _maintenance_cycle {
     _info "• entered maintenance cycle\n"
     sleep 2
@@ -276,6 +317,9 @@ MSG="---------------------------------------------------
 
     IBCP_ARGS="$IBCP_CONF_ARG"
     G_RESPONSE=$(mktemp)
+    IBG_PID=''
+    trap _shutdown_ibcp INT TERM HUP
+    trap _cleanup_ibcp EXIT
 
     while true; do
         cd "$IBCP_DIR"
