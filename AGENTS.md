@@ -4,6 +4,9 @@ Bash-only container entrypoint for the IB Client Portal (IBCP). Only
 `scripts/manager.sh` is an entrypoint; `_env.sh`, `_utils.sh`,
 `_install_ibcp.sh`, and `_run_ibcp.sh` are sourced libraries (the `_` prefix is
 the signal; every file is committed mode 755, so the exec bit means nothing).
+The one exception is `java/`, which holds the login helper described under Login
+below: an SRP handshake is big integer arithmetic, so it is a compiled jar run
+by the same JRE the gateway runs on.
 
 No Dockerfile, CI, tests, or dependency manifest lives here. The IBCP install is
 external: `$IBCP_DIR` (default `/home/ibcp`) must already contain `bin/run.sh`.
@@ -18,6 +21,12 @@ The only check available (no build/test/lint tooling):
 ```bash
 bash -n scripts/manager.sh
 ```
+
+`java/build.sh` builds `java/ibcp-login.jar` from `java/src/ibcpa/` and needs a
+JDK; without one, `ECJ_JAR=/path/to/ecj.jar java/build.sh` compiles with the
+Eclipse compiler on a JRE. The jar it writes is pinned to bytecode 1.8, so
+running it needs only a JRE. The jar is a build product and is not committed, so
+whatever assembles the image has to run this before copying `java/` in.
 
 With a JVM and an extracted tree, the gateway does boot on a dev laptop, which
 is the quickest way to exercise login:
@@ -38,20 +47,54 @@ read raw where used. `IB_LOGINTYPE` is exactly `Live Trading` or
 `Paper Trading` (gateway `login_type` 1/2); blank omits the parameter. Blank
 credentials are not fatal, the gateway still starts for a browser login.
 
-`_maintenance_cycle` concludes a login is needed when `GET $IBCP_URL/` (302 to
-`/sso/Login?...`, body carrying `<title>Login</title>` / `loginformWrapper`)
-matches, or when `GET /v1/api/online-session/state` answers 401. That endpoint
-answers 200 once authenticated and anything else while the gateway is still
-starting. Login is a POST to `/v1/api/online-session/formlogin`.
+`_maintenance_cycle` asks `GET $IBCP_URL/v1/api/iserver/auth/status`, which
+answers 401 while the gateway holds no session and 200 carrying
+`"authenticated":true` once it holds one. Nothing else can tell those two
+apart: an authenticated gateway still answers 302 to `/sso/Login?...` for a
+client carrying no SSO cookies, and the documented
+`/v1/api/online-session/state` is gone (401 unauthenticated, 404 authenticated).
+
+Login is `java/ibcp-login.jar` (`ibcpa.IbcpLogin`), driven by `_login_ibcp`,
+which pipes `$IB_USERNAME` and `$IB_PASSWORD` in on stdin and reads the exit
+code back: 0 in, 1 refused, 2 second factor, 3 could not tell. It replays what
+the gateway's own login page does, in this order:
+
+1. `POST /sso/Authenticator` with `ACTION=INIT&USER&A&RESP_TYPE=JSON&LOGIN_TYPE`,
+   where `A = g^a mod N`, and the same `a` has to survive to step 3.
+2. `POST /sso/Authenticator` with `ACTION=COMPLETEAUTH&USER&M1&EKX&...`, where
+   `M1` is the SRP proof over SHA-1 of hex text and `EKX` is the session key
+   RSA/PKCS#1 v1.5 encrypted under the `rsapub` (exponent 3) from step 1. The
+   server answer carries `M2`, which has to equal the local proof.
+3. Keep the session key digest in the `XYZAB` cookies (path `/sso`). Without
+   them the dispatcher answers with the login page and nothing logs in.
+4. `POST /sso/Dispatcher` with `loginType`, which is what the gateway logs as
+   `Client login succeeds` and then validates on its own.
+
+The redirect the dispatcher hands back is deliberately not followed: it runs out
+through the portal and ends in a logout for anything that is not a browser.
+The digests are picky, so the arithmetic mirrors `$IBCP_DIR/root/webapps` (the
+login bundle) string for string: lowercase hex, `pad()` to multiples of 2 or 8
+digits, SHA-1 over the hex characters rather than their values, and the `N`/`g`
+the server sent rather than the built-in group. `java/.../IbcpLogin.java --debug`
+traces every request, cookie header, and response body to stderr. IB's edge
+answers every path under `/v1/api/` with an empty 401 while no session exists,
+so a 401 there says nothing about the credentials.
 
 ## Gotchas
 
-- Never echo `$IB_PASSWORD`; report username, status, and body only. A 401/403
-  or a `pending2fa` body sets `G_LOGIN_FAILED`, which stalls retries for
-  `$IBCP_LOGIN_RETRY_INTERVAL` so attempts cannot lock the account, and stays
-  set across a gateway restart on purpose.
+- Never echo `$IB_PASSWORD`; report username, status, and body only. It travels
+  to the login helper over stdin, never argv (process listing) and never a URL
+  (gateway log). A refusal or a `pending2fa` body sets `G_LOGIN_FAILED`, which
+  stalls retries for `$IBCP_LOGIN_RETRY_INTERVAL` so attempts cannot lock the
+  account, and stays set across a gateway restart on purpose.
 - Body-less POSTs need `Content-Length: 0`, otherwise IB's edge answers 411, and
-  `GET /` needs `-L` to reach the login page behind the 302.
+  it must be absent otherwise: declaring it beside a real body makes curl drop
+  the body. Same for `-G`, which moves `--data-urlencode` into the URL, so it
+  empties a POST body and puts the password in the gateway log.
+- The cookie jar of the login helper is in memory and its cookies are keyed by
+  path only: the gateway remaps the upstream `Set-Cookie` lines, and a
+  `Domain=.ibkr.com` cookie would otherwise be dropped for a `localhost` client
+  along with the session the handshake just opened.
 - The gateway only loads a real config file inside `$IBCP_DIR`: `bin/run.sh`
   forwards `--conf ../$1`, and a path outside that tree, or a symlink to one,
   dies at startup with `IOException: Stream closed`. So `_generate_ibcp_conf`
@@ -68,3 +111,8 @@ starting. Login is a POST to `/v1/api/online-session/formlogin`.
 - Keep `$IBCP_ARGS` unquoted (`"$IBCP_EXEC" $IBCP_ARGS`) so it word-splits.
 - Env names: `IB_*` is runtime input, `IBCP_*` is install paths and internal
   knobs such as `IBCP_URL`, timeouts, and poll intervals.
+- The login helper is found at `$IBCP_LOGIN_JAR`, resolved next to `scripts/`, so
+  the image has to build it with `java/build.sh` and ship the jar next to
+  `scripts/manager.sh`, with `java` on PATH (override with `IBCP_LOGIN_JAR` /
+  `IBCP_JAVA_BIN`). A missing jar is not fatal: the manager says so and stays
+  available for a browser login.

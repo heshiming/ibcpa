@@ -53,18 +53,20 @@ function _check_login_args {
 
 
 function _ibcp_login_needed {
-    # http://localhost:PORT/ serves IB's SSO login page while no session
-    # exists; the authenticated portal page carries a different title.
+    # /v1/api/iserver/auth/status is the answer to trust: 401 while the gateway
+    # holds no session, 200 carrying "authenticated":true once it holds one, and
+    # anything else while the gateway is still starting.
+    #
+    # GET / cannot tell the two states apart: an authenticated gateway still
+    # answers 302 to /sso/Login for a client that carries no SSO cookies of its
+    # own, which is exactly what a fresh poll looks like. The documented
+    # /v1/api/online-session/state is gone, 401 unauthenticated and 404
+    # authenticated, so it cannot tell them apart either.
     local _code=''
-    _code=$(_ibcp_request GET /)
-    if [ "$_code" = 200 ] && grep -qE '<title>Login</title>|loginformWrapper' "$G_RESPONSE"; then
-        return 0
-    fi
-
-    _code=$(_ibcp_request GET /v1/api/online-session/state)
+    _code=$(_ibcp_request GET /v1/api/iserver/auth/status)
     if [ "$_code" = 401 ]; then
         return 0
-    elif [ "$_code" = 200 ]; then
+    elif [ "$_code" = 200 ] && grep -qE '"authenticated"[[:space:]]*:[[:space:]]*true' "$G_RESPONSE"; then
         return 1
     fi
     return 2
@@ -80,39 +82,42 @@ function _login_ibcp {
         return 1
     fi
 
-    local -a _credentials=(
-        --data-urlencode "user=$IB_USERNAME"
-        --data-urlencode "password=$IB_PASSWORD"
-    )
-    if [ -n "$_login_type" ]; then
-        _credentials+=(--data-urlencode "login_type=$_login_type")
+    if [ ! -f "$IBCP_LOGIN_JAR" ]; then
+        _err "• the login helper $IBCP_LOGIN_JAR is missing (java/build.sh builds it),\n"
+        _err "  so only a browser login at $IBCP_URL is possible.\n"
+        G_LOGIN_FAILED=true
+        return 1
     fi
 
     _info "• logging in as $IB_USERNAME (login type: ${IB_LOGINTYPE:-not specified}) ...\n"
 
-    local _code=''
-    _code=$(_ibcp_request POST /v1/api/online-session/formlogin "${_credentials[@]}")
-    local _body=$(<"$G_RESPONSE")
+    # The credentials go in on stdin: on the command line they would sit in the
+    # process listing, and in a URL they would land in the gateway log.
+    local _out=''
+    local _rc=0
+    _out=$(printf '%s\n%s\n' "$IB_USERNAME" "$IB_PASSWORD" | \
+        "$IBCP_JAVA_BIN" $IBCP_JAVA_OPTS -jar "$IBCP_LOGIN_JAR" \
+            --url "$IBCP_URL" --login-type "$_login_type" --timeout "$IBCP_CURL_TIMEOUT" 2>&1)
+    _rc=$?
 
-    case "$_code" in
-        200|201|204)
-            if printf '%s' "$_body" | grep -qiE 'pending2fa|second.?factor'; then
-                _err "• login needs a second factor, which this manager cannot supply:\n"
-                _err "  $_body\n"
-                G_LOGIN_FAILED=true
-                return 1
-            fi
+    local _line=''
+    while IFS= read -r _line; do
+        [ -n "$_line" ] && _info "  $_line\n"
+    done <<< "$_out"
+
+    case "$_rc" in
+        0)
             _succeeded "• login accepted, waiting for the session to settle ...\n"
             G_LOGIN_WAIT="$IBCP_LOGIN_POLL_INTERVAL"
             return 0 ;;
-        401|403)
-            _err "• login was rejected for $IB_USERNAME (HTTP $_code): $_body\n"
+        1|2)
+            _err "• login was refused for $IB_USERNAME, see the helper lines above.\n"
             _err "• not retrying for $IBCP_LOGIN_RETRY_INTERVAL s to avoid locking the account.\n"
             G_LOGIN_FAILED=true
             return 1 ;;
     esac
 
-    _err "• login attempt failed (HTTP $_code): $_body\n"
+    _err "• login did not complete (login helper exit $_rc), see the helper lines above.\n"
     G_LOGIN_WAIT="$IBCP_SESSION_POLL_INTERVAL"
     return 1
 }

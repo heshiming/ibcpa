@@ -12,3 +12,10 @@ IBCP_LOGIN_POLL_INTERVAL="${IBCP_LOGIN_POLL_INTERVAL:-5}"
 IBCP_SESSION_POLL_INTERVAL="${IBCP_SESSION_POLL_INTERVAL:-60}"
 IBCP_LOGIN_RETRY_INTERVAL="${IBCP_LOGIN_RETRY_INTERVAL:-900}"
 IBCP_CURL_TIMEOUT="${IBCP_CURL_TIMEOUT:-30}"
+# IB logs a gateway in with an SRP handshake, which is big integer and RSA
+# arithmetic rather than bash, so it lives in java/ibcp-login.jar (java/build.sh
+# builds it) and runs on the same JRE the gateway already needs.
+IBCP_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IBCP_LOGIN_JAR="${IBCP_LOGIN_JAR:-$IBCP_SCRIPT_DIR/../java/ibcp-login.jar}"
+IBCP_JAVA_BIN="${IBCP_JAVA_BIN:-java}"
+IBCP_JAVA_OPTS="${IBCP_JAVA_OPTS:--Xmx64m}"
