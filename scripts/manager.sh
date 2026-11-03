@@ -7,6 +7,7 @@ fi
 
 source $(dirname "$BASH_SOURCE")/_env.sh
 source $(dirname "$BASH_SOURCE")/_utils.sh
+source $(dirname "$BASH_SOURCE")/_install_ibcp.sh
 source $(dirname "$BASH_SOURCE")/_run_ibcp.sh
 
 MSG="------------------------------------------------
@@ -15,4 +16,24 @@ MSG="------------------------------------------------
 "
 _info "$MSG"
 
-_run_ibcp
+INSTALLED=''
+
+# Try installation 10 times
+trial=0
+while [ $trial -lt 10 ] ; do
+    trial=$[$trial+1]
+    _install_ibcp "$trial"
+    install_status=$?
+    if [ $install_status -eq 0 ]; then
+        INSTALLED=true
+        break
+    fi
+    _info "• manager will retry installation in 60s ($[$trial+1] of 10) ...\n"
+    for (( i=60; i>0; i--)); do sleep 1 & wait; done
+done
+
+if [ "$INSTALLED" = true ] ; then
+    _run_ibcp
+else
+    _info "• manager is shutting down due to installation failure.\n"
+fi
