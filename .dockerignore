@@ -1,1 +1,7 @@
 ._.DS_Store
+.DS_Store
+.git/
+.cache/
+.crush/
+java/build/
+java/*.jar

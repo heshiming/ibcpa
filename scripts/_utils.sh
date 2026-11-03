@@ -21,6 +21,19 @@ function _wait_for_pid {
     echo "$_pid"
 }
 
+function _sleep {
+    local _seconds="${1:-0}"
+    local _elapsed=0
+    while [ "$_elapsed" -lt "$_seconds" ]; do
+        # A foreground sleep blocks traps until it ends, so sleep in the
+        # background and wait: wait is interruptible, and a trapped signal
+        # (docker stop) is handled at once instead of a poll interval later.
+        sleep 1 &
+        wait
+        _elapsed=$((_elapsed + 1))
+    done
+}
+
 function _kill_process_tree {
     local _pid="$1"
     local _signal="${2:-TERM}"

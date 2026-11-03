@@ -7,6 +7,7 @@ fi
 
 source $(dirname "$BASH_SOURCE")/_env.sh
 source $(dirname "$BASH_SOURCE")/_utils.sh
+source $(dirname "$BASH_SOURCE")/_run_socat.sh
 source $(dirname "$BASH_SOURCE")/_install_ibcp.sh
 source $(dirname "$BASH_SOURCE")/_run_ibcp.sh
 
@@ -15,6 +16,8 @@ MSG="------------------------------------------------
 ------------------------------------------------
 "
 _info "$MSG"
+
+_run_socat
 
 INSTALLED=''
 
@@ -29,7 +32,7 @@ while [ $trial -lt 10 ] ; do
         break
     fi
     _info "• manager will retry installation in 60s ($[$trial+1] of 10) ...\n"
-    for (( i=60; i>0; i--)); do sleep 1 & wait; done
+    _sleep 60
 done
 
 if [ "$INSTALLED" = true ] ; then

@@ -7,6 +7,11 @@ IBCP_CONF_NAME=ibcpa.conf.yaml
 IBCP_CONF_PATH="${IBCP_CONF_PATH:-/tmp/$IBCP_CONF_NAME}"
 IBCP_LISTEN_PORT="${IBCP_LISTEN_PORT:-5001}"
 IBCP_URL="${IBCP_URL:-http://localhost:$IBCP_LISTEN_PORT}"
+# The gateway only serves localhost, so a published container port is reached
+# through socat, which forwards to it and leaves it facing a localhost client.
+# Set to off (or to the listen port) to run without the proxy.
+IBCP_PORT="${IBCP_PORT:-5000}"
+SOCAT_PIDFILE=/var/run/socat.pid
 IBCP_COOKIE_JAR="${IBCP_COOKIE_JAR:-/tmp/ibcpa.cookies.txt}"
 IBCP_LOGIN_POLL_INTERVAL="${IBCP_LOGIN_POLL_INTERVAL:-5}"
 IBCP_SESSION_POLL_INTERVAL="${IBCP_SESSION_POLL_INTERVAL:-60}"

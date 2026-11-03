@@ -1,15 +1,17 @@
 # AGENTS.md
 
 Bash-only container entrypoint for the IB Client Portal (IBCP). Only
-`scripts/manager.sh` is an entrypoint; `_env.sh`, `_utils.sh`,
+`scripts/manager.sh` is an entrypoint; `_env.sh`, `_utils.sh`, `_run_socat.sh`,
 `_install_ibcp.sh`, and `_run_ibcp.sh` are sourced libraries (the `_` prefix is
 the signal; every file is committed mode 755, so the exec bit means nothing).
 The one exception is `java/`, which holds the login helper described under Login
 below: an SRP handshake is big integer arithmetic, so it is a compiled jar run
 by the same JRE the gateway runs on.
 
-No Dockerfile, CI, tests, or dependency manifest lives here. The IBCP install is
-external: `$IBCP_DIR` (default `/home/ibcp`) must already contain `bin/run.sh`.
+No CI, tests, or dependency manifest lives here; `dockerfile` and `build.sh`
+build the image, described under Image below. The IBCP install is
+external: `$IBCP_DIR` (default `/home/ibcp`) holds `bin/run.sh`, downloaded at
+container start rather than baked in.
 The gateway config is rendered at startup by `_generate_ibcp_conf` into
 `$IBCP_CONF_PATH` (default `/tmp/ibcpa.conf.yaml`), plus a copy the gateway can
 load inside `$IBCP_DIR`, so the bundled `root/conf.ibcpa.yaml` is unused.
@@ -20,6 +22,13 @@ The only check available (no build/test/lint tooling):
 
 ```bash
 bash -n scripts/manager.sh
+```
+
+Build the image (multi-arch; `docker build -f dockerfile -t ibcpa .` is the
+single-arch form):
+
+```bash
+./build.sh
 ```
 
 `java/build.sh` builds `java/ibcp-login.jar` from `java/src/ibcpa/` and needs a
@@ -38,6 +47,37 @@ IBCP_DIR=~/clientportal.gw IB_USERNAME=... IB_PASSWORD=... \
 
 Everything else assumes the container: `sudo`, plus Debian's
 `dpkg-reconfigure`/`/usr/share/zoneinfo` when `IB_TIMEZONE` is set.
+
+## Image
+
+`dockerfile` is two stages on `debian:bookworm-slim` (current Debian LTS). The
+first runs `java/build.sh` on a headless JDK to produce the login jar; the
+second installs `curl unzip sudo procps socat tzdata ncurses-base ncurses-bin
+init-system-helpers ca-certificates`, so the only things that are not Debian
+packages are the JRE and this repo.
+
+Java: the gateway ships no JRE and `bin/run.sh` runs `java` from PATH against
+classes compiled for 1.8, so the image installs Temurin 8 (checksum-pinned,
+unpacked to `/opt/java`, `JAVA_HOME` and PATH set) rather than Debian's JRE 17.
+One JRE serves both the gateway and the login helper.
+
+Layout: scripts at `/opt/ibcpa/scripts`, the jar at `/opt/ibcpa/java` (repo
+layout kept so `IBCP_LOGIN_JAR` needs no override), `useradd ibcp` uid 2000 in
+`sudo` with `NOPASSWD` (the scripts `sudo mkdir`/`chown`/`tee` and the timezone
+switch), `WORKDIR /home/ibcp`, and the entrypoint in exec form so the manager is
+PID 1 and its traps run on `docker stop`.
+
+Reachability: the gateway binds localhost, so `_run_socat` (started by the
+manager before installation) listens on `$IBCP_PORT` (default 5000) on every
+interface and forwards to `localhost:$IBCP_LISTEN_PORT`, which keeps the gateway
+facing a localhost client. Publish 5000; `IBCP_PORT` set to `off` (or to the
+listen port) turns the proxy off, and a host without socat just warns. Port 5000
+is taken by AirPlay on macOS, so publish something like `15000:5000` there.
+
+```bash
+docker run -d -p 15000:5000 -e TERM=xterm -e IB_TIMEZONE="America/New York" \
+  -e IB_USERNAME=... -e IB_PASSWORD=... -e IB_LOGINTYPE="Paper Trading" ibcpa
+```
 
 ## Login
 
@@ -106,11 +146,19 @@ so a 401 there says nothing about the credentials.
   and `_run_ibcp` restarts the gateway. A wedged but living JVM goes unnoticed.
 - `_info`/`_succeeded`/`_err` use `printf '%b'`, so call sites pass their own
   `\n`, every escape is interpreted, and working `tput`/terminfo data is needed.
+- `$(<file 2>/dev/null)` expands to nothing in bash 5.2 even when the file is
+  readable, so a pid read that way looks like a failed start. Use
+  `$(cat file 2>/dev/null)`.
+- A foreground `sleep` holds traps until it returns, so `docker stop` would wait
+  out a whole poll interval (up to `$IBCP_LOGIN_RETRY_INTERVAL`). `_sleep`
+  backgrounds the sleep and `wait`s, which is interruptible, and every wait in
+  the supervising path uses it.
 - `_wait_for_pid` and `repl` are unused scaffolding. `_wait_for_pid` waits for a
   file rather than a pid and breaks on paths with spaces.
 - Keep `$IBCP_ARGS` unquoted (`"$IBCP_EXEC" $IBCP_ARGS`) so it word-splits.
 - Env names: `IB_*` is runtime input, `IBCP_*` is install paths and internal
-  knobs such as `IBCP_URL`, timeouts, and poll intervals.
+  knobs such as `IBCP_URL`, `IBCP_PORT` (the proxied port), timeouts, and poll
+  intervals.
 - The login helper is found at `$IBCP_LOGIN_JAR`, resolved next to `scripts/`, so
   the image has to build it with `java/build.sh` and ship the jar next to
   `scripts/manager.sh`, with `java` on PATH (override with `IBCP_LOGIN_JAR` /

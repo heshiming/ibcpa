@@ -176,7 +176,7 @@ function _shutdown_ibcp {
 
 function _maintenance_cycle {
     _info "• entered maintenance cycle\n"
-    sleep 2
+    _sleep 2
     while true; do
         if ! _ibcp_is_running "$IBG_PID"; then
             _info "• IB Client Portal is no longer running, will restart ...\n"
@@ -203,11 +203,11 @@ function _maintenance_cycle {
         fi
 
         if [ "$G_LOGIN_OK" = true ]; then
-            sleep "$IBCP_SESSION_POLL_INTERVAL"
+            _sleep "$IBCP_SESSION_POLL_INTERVAL"
         elif [ "$G_LOGIN_FAILED" = true ]; then
-            sleep "$IBCP_LOGIN_RETRY_INTERVAL"
+            _sleep "$IBCP_LOGIN_RETRY_INTERVAL"
         else
-            sleep "${G_LOGIN_WAIT:-$IBCP_LOGIN_POLL_INTERVAL}"
+            _sleep "${G_LOGIN_WAIT:-$IBCP_LOGIN_POLL_INTERVAL}"
         fi
     done
 }
