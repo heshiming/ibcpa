@@ -1,9 +1,10 @@
 # AGENTS.md
 
 Bash-only container entrypoint for the IB Client Portal (IBCP). Only
-`scripts/manager.sh` is an entrypoint; `_env.sh`, `_utils.sh`, `_run_socat.sh`,
-`_install_ibcp.sh`, and `_run_ibcp.sh` are sourced libraries (the `_` prefix is
-the signal; every file is committed mode 755, so the exec bit means nothing).
+`scripts/manager.sh` is an entrypoint; `_env.sh`, `_utils.sh`, `_session.sh`,
+`_run_socat.sh`, `_install_ibcp.sh`, and `_run_ibcp.sh` are sourced libraries
+(the `_` prefix is the signal; every file is committed mode 755, so the exec bit
+means nothing).
 The one exception is `java/`, which holds the login helper described under Login
 below: an SRP handshake is big integer arithmetic, so it is a compiled jar run
 by the same JRE the gateway runs on.
@@ -87,9 +88,13 @@ read raw where used. `IB_LOGINTYPE` is exactly `Live Trading` or
 `Paper Trading` (gateway `login_type` 1/2); blank omits the parameter. Blank
 credentials are not fatal, the gateway still starts for a browser login.
 
-`_maintenance_cycle` asks `GET $IBCP_URL/v1/api/iserver/auth/status`, which
-answers 401 while the gateway holds no session and 200 carrying
-`"authenticated":true` once it holds one. Nothing else can tell those two
+`_ibcp_probe` (scripts/_session.sh, called by `_maintenance_cycle`) asks
+`GET $IBCP_URL/v1/api/iserver/auth/status`, which answers 401 while the gateway
+holds no session and 200 carrying `"authenticated":true` once it holds one, and
+reads `connected` and `competing` from that same body: an authenticated gateway
+IB has stopped serving traffic for, or that is fighting a competing session, is
+not a usable connection. An absent flag counts as false, so a body that never
+carried one can only ever read as not ready. Nothing else can tell those two
 apart: an authenticated gateway still answers 302 to `/sso/Login?...` for a
 client carrying no SSO cookies, and the documented
 `/v1/api/online-session/state` is gone (401 unauthenticated, 404 authenticated).

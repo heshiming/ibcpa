@@ -17,6 +17,10 @@ IBCP_LOGIN_POLL_INTERVAL="${IBCP_LOGIN_POLL_INTERVAL:-5}"
 IBCP_SESSION_POLL_INTERVAL="${IBCP_SESSION_POLL_INTERVAL:-60}"
 IBCP_LOGIN_RETRY_INTERVAL="${IBCP_LOGIN_RETRY_INTERVAL:-900}"
 IBCP_CURL_TIMEOUT="${IBCP_CURL_TIMEOUT:-30}"
+# A status probe that gets nothing back is tried again a second later before the
+# cycle reports the gateway as not answering, so the worst case is two
+# IBCP_CURL_TIMEOUT windows, well inside IBCP_SESSION_POLL_INTERVAL.
+IBCP_STATUS_RETRIES="${IBCP_STATUS_RETRIES:-2}"
 # IB logs a gateway in with an SRP handshake, which is big integer and RSA
 # arithmetic rather than bash, so it lives in java/ibcp-login.jar (java/build.sh
 # builds it) and runs on the same JRE the gateway already needs.

@@ -52,27 +52,6 @@ function _check_login_args {
 }
 
 
-function _ibcp_login_needed {
-    # /v1/api/iserver/auth/status is the answer to trust: 401 while the gateway
-    # holds no session, 200 carrying "authenticated":true once it holds one, and
-    # anything else while the gateway is still starting.
-    #
-    # GET / cannot tell the two states apart: an authenticated gateway still
-    # answers 302 to /sso/Login for a client that carries no SSO cookies of its
-    # own, which is exactly what a fresh poll looks like. The documented
-    # /v1/api/online-session/state is gone, 401 unauthenticated and 404
-    # authenticated, so it cannot tell them apart either.
-    local _code=''
-    _code=$(_ibcp_request GET /v1/api/iserver/auth/status)
-    if [ "$_code" = 401 ]; then
-        return 0
-    elif [ "$_code" = 200 ] && grep -qE '"authenticated"[[:space:]]*:[[:space:]]*true' "$G_RESPONSE"; then
-        return 1
-    fi
-    return 2
-}
-
-
 function _login_ibcp {
     local _login_type=''
     _login_type=$(_ibcp_login_type_value "$IB_LOGINTYPE")
@@ -184,21 +163,23 @@ function _maintenance_cycle {
         fi
 
         if [ "$G_LOGIN_FAILED" != true ]; then
-            _ibcp_login_needed
-            case $? in
-                0)
+            _ibcp_probe
+            case "$G_PROBE_CODE" in
+                4)
                     if [ "$G_LOGIN_OK" = true ]; then
                         _info "• the session expired, logging in again ...\n"
                     fi
                     G_LOGIN_OK=''
                     _login_ibcp ;;
-                1)
+                0)
                     if [ "$G_LOGIN_OK" != true ]; then
                         _succeeded "• session is authenticated, gateway is ready at $IBCP_URL\n"
                         G_LOGIN_OK=true
                     fi ;;
                 *)
-                    _info "• gateway is not answering at $IBCP_URL yet ...\n" ;;
+                    # Not ready, and nothing to log in over yet. The body is
+                    # never logged: it carries userInfo and the session id.
+                    _info "• gateway session is not usable ($G_PROBE_STATE, http ${G_HTTP_CODE:-000}, curl rc ${G_PROBE_RC:-?}) at $IBCP_URL ...\n" ;;
             esac
         fi
 

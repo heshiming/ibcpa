@@ -7,6 +7,7 @@ fi
 
 source $(dirname "$BASH_SOURCE")/_env.sh
 source $(dirname "$BASH_SOURCE")/_utils.sh
+source $(dirname "$BASH_SOURCE")/_session.sh
 source $(dirname "$BASH_SOURCE")/_run_socat.sh
 source $(dirname "$BASH_SOURCE")/_install_ibcp.sh
 source $(dirname "$BASH_SOURCE")/_run_ibcp.sh
