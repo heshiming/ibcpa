@@ -151,8 +151,10 @@ so a 401 there says nothing about the credentials.
   `$(cat file 2>/dev/null)`.
 - A foreground `sleep` holds traps until it returns, so `docker stop` would wait
   out a whole poll interval (up to `$IBCP_LOGIN_RETRY_INTERVAL`). `_sleep`
-  backgrounds the sleep and `wait`s, which is interruptible, and every wait in
-  the supervising path uses it.
+  backgrounds the sleep and `wait`s for that pid, which is interruptible, and
+  every wait in the supervising path uses it. The pid is required: a bare `wait`
+  also waits for the gateway, so with the gateway alive no `_sleep` ever returns
+  and the maintenance cycle stops after its first line without ever polling.
 - `_wait_for_pid` and `repl` are unused scaffolding. `_wait_for_pid` waits for a
   file rather than a pid and breaks on paths with spaces.
 - Keep `$IBCP_ARGS` unquoted (`"$IBCP_EXEC" $IBCP_ARGS`) so it word-splits.

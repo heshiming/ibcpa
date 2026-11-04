@@ -24,12 +24,21 @@ function _wait_for_pid {
 function _sleep {
     local _seconds="${1:-0}"
     local _elapsed=0
+    local _sleeper=''
     while [ "$_elapsed" -lt "$_seconds" ]; do
         # A foreground sleep blocks traps until it ends, so sleep in the
-        # background and wait: wait is interruptible, and a trapped signal
-        # (docker stop) is handled at once instead of a poll interval later.
+        # background and wait for that one process: wait is interruptible, and a
+        # trapped signal (docker stop) is handled at once instead of a poll
+        # interval later. The pid matters: a bare wait would also wait for the
+        # gateway, which lives as long as the container, so no sleep in the
+        # supervising loop would ever end.
         sleep 1 &
-        wait
+        _sleeper=$!
+        if ! wait "$_sleeper"; then
+            # Interrupted by a trapped signal, so stop waiting and let the
+            # caller re-check its state.
+            return 0
+        fi
         _elapsed=$((_elapsed + 1))
     done
 }
