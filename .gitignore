@@ -5,3 +5,7 @@
 .Trashes
 java/build/
 java/*.jar
+
+# Scratch: the vendored copy of the third-party project plan/ cites as the audit
+# trail for where each mechanism came from. Not ours to commit.
+tmp/

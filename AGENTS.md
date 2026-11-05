@@ -5,7 +5,8 @@ downloads the gateway, starts it, logs it in, and keeps the session up.
 
 - `scripts/manager.sh` is the only entrypoint. The other `scripts/_*.sh` files
   are sourced libraries; the `_` prefix is the signal, and every file is
-  committed mode 755, so the exec bit means nothing.
+  committed mode 755, so the exec bit means nothing. `scripts/health.sh` is the
+  one script anything else runs: the container's `HEALTHCHECK`.
 - `java/` is the one non-bash part: IB's login is an SRP handshake, so it is a
   jar built by `java/build.sh`, run by the same JRE the gateway runs on.
 - The gateway itself is external. `$IBCP_DIR` (default `/home/ibcp`) is
@@ -40,6 +41,8 @@ build.sh                buildx for linux/arm64 and linux/amd64
 docs/HOW_IT_WORKS.md    manager, login, maintenance: how and why
 plan/                   ranked notes on the session machinery
 support/                host-only harness: fake gateway, scenarios, log assertions
+compose.example.yaml    the run, with the restart policy and why
+.gitignore              tmp/ is scratch: a vendored third-party copy plan/ cites
 ```
 
 `ibcp-login.jar` is a build product and is not committed, so whatever assembles
@@ -100,6 +103,48 @@ docker run -d -p 15000:5000 -e TERM=xterm -e IB_TIMEZONE="America/New York" \
   bytecode 1.8), scripts at `/opt/ibcpa/scripts`, the jar at `/opt/ibcpa/java`,
   and user `ibcp` (uid 2000, passwordless sudo). The entrypoint is exec form, so
   the manager is PID 1 and `docker stop` reaches its traps.
+- `compose.example.yaml` is the same run with one addition that matters:
+  `restart: "no"`. A supervisor restart resets this container's refusal count
+  while IB's own counter keeps counting, so an operator, not a restart policy,
+  should be the one deciding to try again.
+- The one-line answer to "is it logged in?" is
+  `docker inspect -f '{{.State.Health.Status}}'`, and `{{json .State.Health}}`
+  shows why not. `--start-period=300s` covers the install retries plus a first
+  login, so a slow start reads `starting`.
+
+## Keeping the session up
+
+`auth/status` is the sensor and everything else follows from it. Its
+`authenticated:true` is not the same as usable: IB also answers `connected:false`
+and `competing:true`, either of which means no traffic flows, and a missing flag
+reads as false.
+
+| Probe state | What the cycle does |
+|---|---|
+| `AUTHENTICATED` | ready, and revived early if `tickle` says the token is close to expiring |
+| `NO_SESSION` | the handshake, unless the login pacing says stop |
+| `COMPETING` | log out the client holding the login, then revive |
+| any other answer | revive, and log in if that fails |
+| `NOT_ANSWERING` | counted; after `IBCP_UNRESPONSIVE_LIMIT` cycles the gateway is recycled |
+
+| Endpoint | For |
+|---|---|
+| `GET /v1/api/iserver/auth/status` | the sensor; the only verdict the cycle acts on |
+| `POST /v1/api/tickle` | keeps the session alive and reports what lifetime is left |
+| `POST /v1/portal/iserver/reauthenticate?force=true` | the revival, which spends no password |
+| `POST /v1/api/logout` | drops the client that holds a competing login |
+| `GET /v1/portal/sso/validate` | read-only expiry, answered even after a logout; written, not called |
+
+Two rules hold the order together. The revival is tried before a restart, because
+a restart destroys the upstream session the revival needs. And the revival is
+never gated by the login pacing: it carries no password, so it cannot lock an
+account, and a container that stopped spending passwords still recovers the
+sessions it holds.
+
+The cycle ends the gateway, and lets a fresh one start, on exactly three
+conditions: the pid is gone, `IBCP_RECOVERY_LIMIT` recoveries failed, or
+`IBCP_UNRESPONSIVE_LIMIT` cycles got no answer at all. The last one is what a pid
+check cannot see: a JVM that is alive and serving nothing.
 
 ## Environment
 
@@ -108,34 +153,45 @@ docker run -d -p 15000:5000 -e TERM=xterm -e IB_TIMEZONE="America/New York" \
 - `IBCP_*` is install paths and internal knobs, each defaulted in
   `scripts/_env.sh`; a new knob gets a default there too.
 
-| Knob | Default |
-|---|---|
-| `IBCP_DIR` | `/home/ibcp` |
-| `IBCP_DOWNLOAD_URL` | IB's `clientportal.gw.zip` |
-| `IBCP_CONF_PATH` | `/tmp/ibcpa.conf.yaml` |
-| `IBCP_LISTEN_PORT` | `5001`, the gateway, localhost only |
-| `IBCP_PORT` | `5000`, the published port; `off` disables the proxy |
-| `IBCP_PROXY_LIMIT` | `3`, proxy restarts tried before the published port is given up on; `0` never gives up |
-| `IBCP_URL` | `http://localhost:$IBCP_LISTEN_PORT` |
-| `IBCP_COOKIE_JAR` | `/tmp/ibcpa.cookies.txt` |
-| `IBCP_HEALTH_FILE` | `/tmp/ibcpa.state`, what the cycle publishes for `health.sh` |
-| `IBCP_HEALTH_MAX_AGE` | `180`, how stale that file may get before the probe fails |
-| `IBCP_LOGIN_POLL_INTERVAL` | `5` |
-| `IBCP_SESSION_POLL_INTERVAL` | `60` |
-| `IBCP_SESSION_REFRESH_AHEAD` | `900` |
-| `IBCP_LOGIN_RETRY_INTERVAL` | `900`, and the start of the doubling |
-| `IBCP_LOGIN_RETRY_MAX` | `7200`, the most one refusal can make the loop wait |
-| `IBCP_LOGIN_MAX_ATTEMPTS` | `5`, refusals before automated login stops; `0` never stops |
-| `IBCP_2FA_RETRY_INTERVAL` | `3600`, after a password IB accepted but cannot use yet |
-| `IBCP_CURL_TIMEOUT` | `30` |
-| `IBCP_STATUS_RETRIES` | `2` |
-| `IBCP_REAUTH_WAIT` | `15` |
-| `IBCP_LOGOUT_ON_COMPETING` | `true`; `off` leaves a competing session alone |
-| `IBCP_COMPETING_WAIT` | `5` |
-| `IBCP_RECOVERY_LIMIT` | `3` |
-| `IBCP_UNRESPONSIVE_LIMIT` | `3` |
-| `IBCP_LOGIN_JAR` | `../java/ibcp-login.jar` next to `scripts/` |
-| `IBCP_JAVA_BIN` / `IBCP_JAVA_OPTS` | `java` / `-Xmx64m` |
+| Knob | Default | Read by | Added |
+|---|---|---|---|
+| `IBCP_DIR` | `/home/ibcp` | install, run | |
+| `IBCP_DOWNLOAD_URL` | IB's `clientportal.gw.zip` | install | |
+| `IBCP_CONF_PATH` | `/tmp/ibcpa.conf.yaml` | run | |
+| `IBCP_LISTEN_PORT` | `5001`, the gateway, localhost only | run, socat, session | |
+| `IBCP_PORT` | `5000`, the published port; `off` disables the proxy | socat, session | |
+| `IBCP_URL` | `http://localhost:$IBCP_LISTEN_PORT` | session | |
+| `IBCP_COOKIE_JAR` | `/tmp/ibcpa.cookies.txt` | run | |
+| `IBCP_LOGIN_JAR` | `../java/ibcp-login.jar` next to `scripts/` | run | |
+| `IBCP_JAVA_BIN` / `IBCP_JAVA_OPTS` | `java` / `-Xmx64m` | run | |
+| `IBCP_CURL_TIMEOUT` | `30` | session | |
+| `IBCP_LOGIN_POLL_INTERVAL` | `5` | run, session | |
+| `IBCP_SESSION_POLL_INTERVAL` | `60` | run, session | |
+| `IBCP_STATUS_RETRIES` | `2` | session | 01 |
+| `IBCP_REAUTH_WAIT` | `15` | session | 02 |
+| `IBCP_RECOVERY_LIMIT` | `3` | session | 03 |
+| `IBCP_UNRESPONSIVE_LIMIT` | `3` | session | 04 |
+| `IBCP_SESSION_REFRESH_AHEAD` | `900` | session | 05 |
+| `IBCP_LOGOUT_ON_COMPETING` | `true`; `off` leaves a competing session alone | run | 06 |
+| `IBCP_COMPETING_WAIT` | `5` | session | 06 |
+| `IBCP_PROXY_LIMIT` | `3`, proxy restarts before the port is given up on; `0` never | session | 08 |
+| `IBCP_LOGIN_RETRY_INTERVAL` | `900`, and where the doubling after a refusal starts | session | 09 |
+| `IBCP_LOGIN_RETRY_MAX` | `7200`, the longest one refusal can make the loop wait | session | 09 |
+| `IBCP_LOGIN_MAX_ATTEMPTS` | `5`, refusals before automated login stops; `0` never | session | 09 |
+| `IBCP_2FA_RETRY_INTERVAL` | `3600`, after a password IB accepted but cannot use yet | session | 09 |
+| `IBCP_HEALTH_FILE` | `/tmp/ibcpa.state` | session writes, `health.sh` reads | 10 |
+| `IBCP_HEALTH_MAX_AGE` | `180`, how stale that file may get | `health.sh` | 10 |
+
+- Intervals, timeouts and waits are safe to tune per environment. Three are
+  load-bearing: `IBCP_RECOVERY_LIMIT` and `IBCP_UNRESPONSIVE_LIMIT` count cycles,
+  so they are how long a session stays broken and how fast a wedged JVM is
+  replaced, and `IBCP_LOGIN_MAX_ATTEMPTS` sits under IB's own lockout counter, so
+  raising it trades a lockout for a slower stop.
+- `IBCP_HEALTH_MAX_AGE` is three `IBCP_SESSION_POLL_INTERVAL` cycles. Changing one
+  without the other makes the healthcheck page over two lost polls.
+- A cycle can wait as long as a login cooldown, which is only bearable because
+  every wait in that path is `_sleep` and `docker stop` interrupts it. That is the
+  one invariant the table cannot carry.
 
 ## Rules that break silently
 
@@ -179,6 +235,13 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
   whoever else holds that login: that is deliberate, so `IBCP_LOGOUT_ON_COMPETING=off`
   turns it off, and a clear that did not work backs off for
   `IBCP_LOGIN_RETRY_INTERVAL` instead of spending another login.
+- `authenticated:true` alone is not a usable session: IB also answers
+  `connected:false` and `competing:true`, and either means no traffic flows. A
+  missing flag reads as false, so an answer that omits one is not a pass.
+- Transport is classified before the body. A refused connection leaves
+  `%{http_code}` at `000` with curl exiting 7 (28 timed out, 52 empty reply), and
+  curl leaves the previous poll's body in `$G_RESPONSE`, so reading the body first
+  turns a stale answer into a live session.
 - `auth/status` is the probe; `tickle` only contributes the countdown. Its two
   fields are top level and read with `sed`, which is exactly what
   `iserver.authStatus` is not, so do not move the probe there.

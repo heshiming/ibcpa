@@ -3,7 +3,7 @@
 must: gateway session is not usable (NO_SESSION
 must: logging in as devuser
 must-once: login was refused for devuser
-must: not retrying login for 30 s (refusal 1 of 5) to avoid locking the account
+must: not retrying login for 600 s (refusal 1 of 5) to avoid locking the account
 must-count: 1 logging in as devuser
 must-not: revived without logging in
 must-not: not-a-real-password

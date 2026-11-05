@@ -178,9 +178,34 @@ target can be owned by root.
 Rendered keys: `ip2loc`, `proxyRemoteSsl`, `proxyRemoteHost`, `listenPort`,
 `listenSsl`, `ccp`, `svcEnvironment`, `authDelay`, `portalBaseURL`,
 `serverOptions`, `cors`, `webApps`, `ips`. Only `listenPort` is derived from an
-environment variable. The shipped templates carry no session-lifetime key, and
-the drop-off is IB's upstream token lifetime, so no config value here can keep
-a session alive: that is the maintenance loop's job.
+environment variable.
+
+Whether a config value could keep a session alive instead of the poll loop was
+checked against an extracted gateway tree, and the check is worth keeping because
+the obvious form of it does not work: the shipped templates indent every key, so
+`grep -E '^[a-zA-Z0-9]+:'` finds nothing.
+
+```bash
+# keys the shipped templates actually know (every one of them is indented)
+grep -hoE '^[[:space:]]*[a-zA-Z0-9]+:' "$IBCP_DIR"/root/conf*.yaml | sort -u
+# keys the gateway itself knows, read off the classes it ships
+cd "$IBCP_DIR" && unzip -qo dist/ibgroup.web.core.iblink.router.clientportal.gw.jar \
+  'ibgroup/web/core/clientportal/gw/*' -d /tmp/gwjar
+grep -aoE 'get[A-Z][A-Za-z]+' \
+  /tmp/gwjar/ibgroup/web/core/clientportal/gw/Config.class | sort -u
+```
+
+The templates know the thirteen keys above plus `sslCert`, `sslPwd`, `deny`,
+`allow`, `allowCredentials`, `blockedThreadCheckInterval`, `eventLoopPoolSize`,
+`internalBlockingPoolSize`, `maxWorkerExecuteTime`, `workerPoolSize` and `index`,
+and not one of them is about session lifetime. `Config` has four getters the
+templates never use: `getSsoPing`, `getTickleDelay`, `getTst` and `getTwsBaseURL`.
+The first three are read by a `SsoService` that has a `tickleSession` method and
+logs `sso tst complete url status={}`, which says the gateway can ping the SSO
+session itself. What they default to is not readable without a `javap`, and
+nothing renders them, so whether one of them would extend the token's life from
+the gateway's side is [an open plan item](../plan/README.md) rather than an
+answer, and `_generate_ibcp_conf` is the only place it could belong.
 
 ## Login
 
@@ -601,9 +626,10 @@ apart: `NOT_ANSWERING` once is a start in progress, `NOT_ANSWERING` for
 - **A frozen JVM is killed, not thawed.** No supported IB state looks like a
   `SIGSTOP`ed process, and `_kill_ibcp` already has a KILL fallback for a JVM that
   ignores TERM.
-- **Nothing caps the recycles per container yet.** A JVM that wedges every ten
-  minutes restarts forever; the cap question is settled alongside the login caps in
-  `plan/09`.
+- **Nothing caps the recycles.** A JVM that wedges every ten minutes restarts
+  forever, visible only as the same line repeating. Item 09 put a cap on logins and
+  not here on purpose: every login attempt spends the account, a recycle spends a
+  session that is already gone.
 
 ## Reporting what the session is doing
 

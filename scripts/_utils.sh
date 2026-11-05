@@ -14,6 +14,8 @@ function _err {
     printf '%b' "$(tput setaf 1)$_po$(tput setaf 7)"
 }
 
+# Not for the supervising path, which waits only with _sleep: this one waits with
+# a foreground sleep. Handy at a shell, where a gateway is starting by hand.
 function _wait_for_pid {
     local _pid=''
     while [ ! -f $* ]; do sleep 0.25; done
@@ -53,6 +55,8 @@ function _kill_process_tree {
     kill -"$_signal" "$_pid" 2>/dev/null
 }
 
+# Unused: repeats a character, for the separators and rules a terminal would
+# otherwise paint with tput.
 function repl() {
     printf "$1"'%.s' $(eval "echo {1.."$(($2))"}")
 }

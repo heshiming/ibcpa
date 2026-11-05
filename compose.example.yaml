@@ -1,0 +1,18 @@
+# The container as compose sees it. Credentials belong in an env file or a
+# secret, not in this one: see AGENTS.md for what each IB_* variable does.
+services:
+  ibcpa:
+    build: .
+    ports:
+      - "15000:5000"        # 5000 is the proxied port; on macOS it is AirPlay
+    environment:
+      TERM: xterm           # the manager's colour output needs terminfo data
+      IB_TIMEZONE: "America/New York"
+      IB_USERNAME: "..."
+      IB_PASSWORD: "..."
+      IB_LOGINTYPE: "Paper Trading"    # or "Live Trading"; blank omits it
+    # A supervisor restart resets this container's refusal count while IB's own
+    # counter keeps counting, so the policy that "fixes" a lockout is the one that
+    # reaches it. An operator who has logged in through a browser should be the one
+    # deciding to try again.
+    restart: "no"
