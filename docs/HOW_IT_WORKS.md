@@ -262,8 +262,9 @@ gateway and a JVM being replaced still holds `listenPort`.
         │  _wait = _ibcp_wait_interval  (the only reader of            │
         │                                G_LOGIN_FAILED, G_LOGIN_WAIT) │
         │                                                              │
-        ├── AUTHENTICATED → ready once ────────────────────────────────┤
-        │       wait IBCP_SESSION_POLL_INTERVAL                        │
+        ├── AUTHENTICATED → ready once, read the countdown ────────────┤
+        │   ├─ under IBCP_SESSION_REFRESH_AHEAD left → revive, wait    │
+        │   └─ otherwise wait IBCP_SESSION_POLL_INTERVAL ──────────────┤
         ├── NO_SESSION → report, _login_ibcp unless logins are blocked─┤
         │       wait whatever that login outcome asked for             │
         ├── COMPETING → report, wait ──────────────────────────────────┤
@@ -291,6 +292,12 @@ gateway and a JVM being replaced still holds `listenPort`.
 - **The ladder is ordered by cost.** The revival spends no credential and goes
   first; the handshake waits for it to fail; the restart is last because it destroys
   the upstream session the revival needs.
+- **A ready session is revived before its token runs out.** `tickle` reports how
+  much lifetime the SSO token has left, and under `IBCP_SESSION_REFRESH_AHEAD` of
+  it the ready branch spends that revival while the session still works, so the
+  drop becomes a scheduled event rather than the next poll's surprise. No
+  countdown, no action: see
+  [Refreshing before the session drops](#refreshing-before-the-session-drops).
 - **One wait per cycle, read in one place.** Each branch sets `_wait` and the loop
   sleeps it. `_ibcp_wait_interval` alone reads `G_LOGIN_FAILED` and `G_LOGIN_WAIT`:
   logins `IBCP_LOGIN_POLL_INTERVAL`, a healthy session `IBCP_SESSION_POLL_INTERVAL`,
@@ -359,6 +366,8 @@ into the URL and empty the body.
 | `G_LOGIN_WAIT` | `_login_ibcp` | how long the last login outcome asked the loop to wait |
 | `G_HTTP_CODE`, `G_PROBE_RC`, `G_PROBE_CODE`, `G_PROBE_STATE` | `_ibcp_probe` | the last probe, human-readable and machine-readable twins |
 | `G_SESSION_COOKIE` | nothing yet | see below |
+| `G_SSO_EXPIRES_AT` | `_ibcp_session_deadline`, `_run_ibcp` | when the SSO token runs out, as a deadline on this clock; empty means the gateway does not say |
+| `G_SESSION_ID` | `_ibcp_session_deadline`, `_run_ibcp` | the session that countdown belongs to, for the log line |
 
 ## The recovery ladder
 
@@ -386,7 +395,7 @@ The two portal calls behind the rungs, one still uncalled:
 
 | Function | Call | What it answers |
 |---|---|---|
-| `_ibcp_revalidate` | `GET /v1/portal/sso/validate` | read-only, answers even after a logout; `RESULT` is a status *string* (`success`), so `_ibcp_json_positive` matches by value. A candidate for `plan/05` |
+| `_ibcp_revalidate` | `GET /v1/portal/sso/validate` | read-only, answers even after a logout; `RESULT` is a status *string* (`success`), so `_ibcp_json_positive` matches by value. Still uncalled: `plan/05` read the expiry from `tickle` instead |
 | `_ibcp_reauthenticate` | `POST /v1/portal/iserver/reauthenticate?force=true` | rung one: IB keeps the upstream session alive after the gateway logged the client out |
 
 Rules for anyone adding a rung:
@@ -407,6 +416,48 @@ Rules for anyone adding a rung:
   the hook for that assumption: empty until a live gateway answers 401, and if it
   ever carries the digest from step 4 of the handshake it stays in the shell's memory
   and never in a file, because it is a bearer credential. A restart clears it.
+
+## Refreshing before the session drops
+
+The ladder repairs a session that is already broken. `_ibcp_session_deadline` is
+what makes the break predictable instead: `POST /v1/api/tickle` answers with
+`ssoExpires`, how much lifetime the SSO token still has, and the ready branch
+turns that into a deadline on its own clock. Under `IBCP_SESSION_REFRESH_AHEAD`
+seconds of lifetime left it spends `_ibcp_reauthenticate` on a session that still
+works, which is the same call rung one uses and costs the same nothing.
+
+| Field | Where it sits in the body | Read by | Why |
+|---|---|---|---|
+| `ssoExpires` | top level | `_ibcp_session_deadline` | the deadline, and flat, so `sed` is enough |
+| `session` | top level | `_ibcp_session_deadline` | the log line, so a countdown is attributable |
+| `iserver.authStatus` | nested | `_ibcp_probe`, from `auth/status` | the flags, which cannot be read this way |
+
+- **`auth/status` stays the sensor.** One endpoint keeps `_ibcp_classify` down to
+  one code per cycle, and `tickle` cannot answer the flags with a flat read. It
+  contributes the countdown and nothing else.
+- **No countdown is a normal gateway, not a broken one.** `ssoExpires` absent, a
+  `tickle` that 401s or 5xxs, a curl that reaches nothing: all leave the deadline
+  empty and the cycle waits like it did before this existed, so the ladder still
+  discovers the drop. Nothing else reads the two globals.
+- **`ssoExpires` is a duration, not a moment.** The `tickle` body IBind, IB's
+  sibling web client, recorded from a live gateway carries a six-figure value
+  where an epoch in milliseconds would have eleven digits, so the deadline is
+  `now + ssoExpires`. Whether it counts down between
+  reads, and whether `reauthenticate` resets it, is `plan/05`'s measurement
+  against a live gateway; a reset means one refresh per lifetime, no reset means
+  one ask per ready cycle, which spends nothing but log lines.
+- **`tickle` goes through `_ibcp_request` with no extra arguments**, which is what
+  gives a body-less POST its `Content-Length: 0` without `-G`, and the cookie jar
+  is what makes it answer 200 instead of 401. It is only ever called on a cycle
+  whose probe just said `AUTHENTICATED`.
+- **The wait stays interruptible.** The refresh ends in
+  `_ibcp_reauthenticate`'s `_sleep "$IBCP_REAUTH_WAIT"`, so a `docker stop`
+  arriving mid-refresh still lands at once.
+- **A failed refresh is not reported as one.** The next probe reports the real
+  state and the ladder takes over from there, which is why the branch ignores the
+  return value: the alternative is two places describing one session.
+- **Only the countdown and the session id are ever logged.** The body also carries
+  account and server info. A session id is safe where a cookie value is not.
 
 ## Recycling a gateway that stopped answering
 

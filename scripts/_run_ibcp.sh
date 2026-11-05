@@ -174,7 +174,19 @@ function _maintenance_cycle {
         case "$G_PROBE_STATE" in
             AUTHENTICATED)
                 _ibcp_mark_ready
-                _wait="$IBCP_SESSION_POLL_INTERVAL" ;;
+                _wait="$IBCP_SESSION_POLL_INTERVAL"
+                # Ready and about to expire is the one state the probe cannot see:
+                # auth/status says authenticated right up to the cycle where it
+                # stops saying it. The countdown turns that drop into an event with
+                # a time on it, and the revival is the same call the ladder uses,
+                # so nothing here spends a credential. A refresh that fails is not
+                # an incident: the next probe reports the real state and the ladder
+                # takes over from there.
+                _ibcp_session_deadline
+                if _ibcp_refresh_due; then
+                    _info "• refreshing the session ahead of expiry ...\n"
+                    _ibcp_reauthenticate
+                fi ;;
             NO_SESSION)
                 # IB's 401: nothing to revive, so straight to the handshake, when
                 # the handshake is allowed to run at all.
@@ -351,5 +363,7 @@ MSG="---------------------------------------------------
         G_RECOVERY_ATTEMPTS=0
         G_UNANSWERING=0
         G_SESSION_COOKIE=''
+        G_SSO_EXPIRES_AT=''
+        G_SESSION_ID=''
     done
 }

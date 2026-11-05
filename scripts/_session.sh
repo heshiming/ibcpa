@@ -1,10 +1,11 @@
 # Session state as the gateway's own status endpoint reports it. _run_ibcp.sh
 # owns the process; everything here is about whether IB still serves traffic
 # for the session that process holds, which is a different question and one a
-# pid check cannot answer. The one recovery that costs no credentials lives here
-# for the same reason: it is decided by that status endpoint, not by the process,
-# and so does the ladder that orders the recoveries. A rung may call _login_ibcp
-# in _run_ibcp.sh, since names resolve at call time.
+# pid check cannot answer, and about how much longer IB means to keep serving it.
+# The one recovery that costs no credentials lives here for the same reason: it is
+# decided by that status endpoint, not by the process, and so does the ladder that
+# orders the recoveries. A rung may call _login_ibcp in _run_ibcp.sh, since names
+# resolve at call time.
 
 G_PROBE_CODE=''
 G_PROBE_STATE=''
@@ -24,6 +25,12 @@ G_RECOVERY_ATTEMPTS=0
 # Cycles that got no answer at all, bounded by IBCP_UNRESPONSIVE_LIMIT. Kept apart
 # from the rungs above so a wedged JVM reads differently from an IB refusal.
 G_UNANSWERING=0
+# When the SSO token IB holds runs out, as a deadline on this machine's clock, and
+# the session id it belongs to. Both are read from tickle, and both stay empty for
+# a gateway that reports no expiry, which is a gateway that does not say rather
+# than a setup that is broken: the ladder then discovers drops as usual.
+G_SSO_EXPIRES_AT=''
+G_SESSION_ID=''
 
 
 function _ibcp_json_true {
@@ -252,6 +259,64 @@ function _ibcp_mark_unusable {
     # carries userInfo and the session id.
     _ibcp_mark_not_ready
     _info "• gateway session is not usable ($G_PROBE_STATE, http ${G_HTTP_CODE:-000}, curl rc ${G_PROBE_RC:-?}) at $IBCP_URL ...\n"
+}
+
+
+function _ibcp_session_deadline {
+    # tickle carries what auth/status does not: how long the SSO token has left,
+    # and the id of the session it belongs to. auth/status stays the sensor: one
+    # endpoint keeps the classifier honest, and ssoExpires and session are top
+    # level in this body while the flags live nested in iserver.authStatus, so
+    # this body could not be read with sed the way the other one is.
+    #
+    # It goes through _ibcp_request because that is what makes the call
+    # authorised at all: the cookie jar carries the session the handshake opened,
+    # and the portal wrapper that never follows a redirect deliberately sends no
+    # jar. As a POST with no extra arguments it gets Content-Length: 0 and does
+    # not get -G, which together are the difference between a tickle and a 411.
+    # The redirects that wrapper follows cannot invent a deadline either way: a
+    # chain ends either on a body with no ssoExpires or on a code that is not 200.
+    local _code=''
+    local _ms=''
+
+    # Cleared before the call, so nothing downstream can act on a countdown left
+    # over from a session that has since been replaced.
+    G_SSO_EXPIRES_AT=''
+    G_SESSION_ID=''
+
+    _code=$(_ibcp_request POST /v1/api/tickle)
+    if [ "$_code" != 200 ]; then
+        # A 401 means the session went away between the probe and here, which the
+        # next cycle's probe reports in full. Anything else says only that no
+        # countdown came back, so neither is an incident to narrate.
+        return 1
+    fi
+
+    # Reaching here means a body was just written, so $G_RESPONSE is a file.
+    _ms=$(sed -n 's/.*"ssoExpires"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+        "$G_RESPONSE" | head -n 1)
+    G_SESSION_ID=$(sed -n 's/.*"session"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$G_RESPONSE" | head -n 1)
+
+    if [ -z "$_ms" ]; then
+        return 1
+    fi
+
+    # ssoExpires is a duration, not a moment: the tickle body IBind recorded from a
+    # live gateway carries a six-figure value where an epoch in milliseconds would
+    # have eleven digits. So the deadline is dated from the clock at the read.
+    G_SSO_EXPIRES_AT=$(( $(date +%s) + _ms / 1000 ))
+    _info "• session ${G_SESSION_ID:-unknown} expires in $(( _ms / 1000 ))s\n"
+    return 0
+}
+
+
+function _ibcp_refresh_due {
+    # No deadline is not the same as due: a gateway that reports no expiry leaves
+    # discovery to the ladder. The margin is the whole point, since acting at the
+    # deadline itself is acting on a token that is already gone.
+    [ -n "$G_SSO_EXPIRES_AT" ] && \
+        [ "$G_SSO_EXPIRES_AT" -le $(( $(date +%s) + IBCP_SESSION_REFRESH_AHEAD )) ]
 }
 
 

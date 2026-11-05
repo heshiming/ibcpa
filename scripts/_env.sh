@@ -15,6 +15,11 @@ SOCAT_PIDFILE=/var/run/socat.pid
 IBCP_COOKIE_JAR="${IBCP_COOKIE_JAR:-/tmp/ibcpa.cookies.txt}"
 IBCP_LOGIN_POLL_INTERVAL="${IBCP_LOGIN_POLL_INTERVAL:-5}"
 IBCP_SESSION_POLL_INTERVAL="${IBCP_SESSION_POLL_INTERVAL:-60}"
+# How much lifetime a ready session must still have before the cycle revives it
+# ahead of expiry. 15 minutes is 15 polls at the interval above, so the deadline
+# is acted on well before it passes even when a couple of cycles fail. Set to 0
+# to leave the ladder to discover the drop, which is what it is for.
+IBCP_SESSION_REFRESH_AHEAD="${IBCP_SESSION_REFRESH_AHEAD:-900}"
 IBCP_LOGIN_RETRY_INTERVAL="${IBCP_LOGIN_RETRY_INTERVAL:-900}"
 IBCP_CURL_TIMEOUT="${IBCP_CURL_TIMEOUT:-30}"
 # A status probe that gets nothing back is tried again a second later before the

@@ -25,7 +25,7 @@ scripts/
   manager.sh            entrypoint: timezone, proxy, install, hand off
   _env.sh               every default in the repo, in one place
   _utils.sh             printing, interruptible _sleep, process tree kill
-  _session.sh           probe, revival, recovery ladder, unresponsive bound
+  _session.sh           probe, expiry, revival, ladder, unresponsive bound
   _run_socat.sh         published port -> localhost-only gateway
   _install_ibcp.sh      download, verify, unpack the gateway
   _run_ibcp.sh          config, start/stop, login, maintenance loop, cleanup
@@ -99,6 +99,7 @@ docker run -d -p 15000:5000 -e TERM=xterm -e IB_TIMEZONE="America/New York" \
 | `IBCP_COOKIE_JAR` | `/tmp/ibcpa.cookies.txt` |
 | `IBCP_LOGIN_POLL_INTERVAL` | `5` |
 | `IBCP_SESSION_POLL_INTERVAL` | `60` |
+| `IBCP_SESSION_REFRESH_AHEAD` | `900` |
 | `IBCP_LOGIN_RETRY_INTERVAL` | `900` |
 | `IBCP_CURL_TIMEOUT` | `30` |
 | `IBCP_STATUS_RETRIES` | `2` |
@@ -136,3 +137,6 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
   recycle a healthy JVM straight through an IB outage.
 - Revival, then login, then a restart, in that order. A restart destroys the
   upstream session `reauthenticate` needs, and `G_LOGIN_FAILED` gates logins only.
+- `auth/status` is the probe; `tickle` only contributes the countdown. Its two
+  fields are top level and read with `sed`, which is exactly what
+  `iserver.authStatus` is not, so do not move the probe there.
