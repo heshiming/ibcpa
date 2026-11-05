@@ -7,6 +7,10 @@
 #   must: the session was revived without logging in
 #   must-once: login was refused
 #   must-not: not-a-real-password
+#   state: status=AUTHENTICATED
+#
+# state: reads the file the cycle publishes for scripts/health.sh rather than the
+# log, since that file is what an operator and a healthcheck look at.
 #
 # The must-not lines that name the password are the reason for a pattern file
 # rather than a hand-typed grep: every case re-asserts that the secret never
@@ -41,6 +45,7 @@ fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ibcpa-case-$CASE.XXXXXX")"
 LOG="$WORK/log"
 GW_LOG="$WORK/gateway.log"
+STATE_FILE="$WORK/gateway/state"
 
 # A free port from the OS, so a case never collides with a real gateway or with
 # another case. The fake gets the same port the loop is told to poll, which is
@@ -138,6 +143,12 @@ while IFS= read -r line; do
             hits=$(grep -cF -- "$pattern" "$LOG")
             [ "$hits" = "$want" ]
             report "$line (seen $hits)" $? ;;
+        'state: '*)
+            # The healthcheck reads this file instead of the log, so the words in
+            # it need a witness of their own.
+            pattern="${line#state: }"
+            grep -qF -- "$pattern" "$STATE_FILE" 2>/dev/null
+            report "$line" $? ;;
         'must-not: '*)
             pattern="${line#must-not: }"
             if grep -qF -- "$pattern" "$LOG"; then
@@ -161,6 +172,8 @@ fi
 printf 'FAIL %s\n' "$CASE"
 printf '%s\n' '---- log ----'
 cat "$LOG"
+printf '%s\n' '---- state file ----'
+cat "$STATE_FILE" 2>/dev/null
 printf '%s\n' '---- gateway (last 30 calls) ----'
 tail -n 30 "$GW_LOG"
 printf 'work kept at %s\n' "$WORK"

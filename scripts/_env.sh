@@ -61,6 +61,12 @@ IBCP_RECOVERY_LIMIT="${IBCP_RECOVERY_LIMIT:-3}"
 # is polling at the login interval or the session interval, and no second knob can
 # disagree about which one applies.
 IBCP_UNRESPONSIVE_LIMIT="${IBCP_UNRESPONSIVE_LIMIT:-3}"
+# What the last cycle knew, published for scripts/health.sh and for anyone who
+# wants the answer without reading logs. Not inside $IBCP_DIR: that tree belongs
+# to the gateway. The two defaults are repeated in health.sh, which sources
+# nothing, so changing one means changing the other.
+IBCP_HEALTH_FILE="${IBCP_HEALTH_FILE:-/tmp/ibcpa.state}"
+IBCP_HEALTH_MAX_AGE="${IBCP_HEALTH_MAX_AGE:-180}"
 # IB logs a gateway in with an SRP handshake, which is big integer and RSA
 # arithmetic rather than bash, so it lives in java/ibcp-login.jar (java/build.sh
 # builds it) and runs on the same JRE the gateway already needs.

@@ -55,4 +55,8 @@ WORKDIR /home/ibcp
 # so it still sees a localhost client.
 EXPOSE 5000/tcp
 EXPOSE 5001/tcp
+# The start period covers a slow download plus a first login, so a container that
+# is still installing reports starting rather than unhealthy.
+HEALTHCHECK --interval=60s --timeout=5s --start-period=300s --retries=3 \
+    CMD /opt/ibcpa/scripts/health.sh
 ENTRYPOINT ["/opt/ibcpa/scripts/manager.sh"]

@@ -29,6 +29,9 @@ export IBCP_LISTEN_PORT="$FAKE_PORT"
 export IBCP_URL="http://127.0.0.1:$FAKE_PORT"
 export IBCP_PORT=off
 export IBCP_COOKIE_JAR="$DEV_DIR/cookies.txt"
+# Per case, so concurrent cases do not overwrite each other's state and nothing is
+# left behind in /tmp when the work directory goes.
+export IBCP_HEALTH_FILE="$DEV_DIR/state"
 export IBCP_LOGIN_JAR="$SUPPORT_DIR/dummy.jar"
 export IBCP_JAVA_BIN="$SUPPORT_DIR/fake_login.sh"
 export IBCP_JAVA_OPTS=''

@@ -19,6 +19,7 @@ numbers move.
 - [Refreshing before the session drops](#refreshing-before-the-session-drops)
 - [Clearing a competing session](#clearing-a-competing-session)
 - [Recycling a gateway that stopped answering](#recycling-a-gateway-that-stopped-answering)
+- [Reporting what the session is doing](#reporting-what-the-session-is-doing)
 - [Signals, waits, and shutdown](#signals-waits-and-shutdown)
 - [Driving the loop without IB](#driving-the-loop-without-ib)
 - [Gotchas, with the reason for each](#gotchas-with-the-reason-for-each)
@@ -62,6 +63,7 @@ names at call time, so `_session.sh` may call `_ibcp_request` even though
 | `scripts/_run_socat.sh` | the published port, started and restarted under `start-stop-daemon` |
 | `scripts/_install_ibcp.sh` | download, verify, unpack the gateway |
 | `scripts/_run_ibcp.sh` | conf rendering, process start/stop, login, maintenance loop, cleanup |
+| `scripts/health.sh` | the container healthcheck: reads the state file, sources nothing |
 | `java/…/IbcpLogin.java` | the SRP handshake and everything IB's login page does |
 | `java/build.sh` | the jar, pinned to bytecode 1.8 so a JRE is enough |
 | `support/` | the host-only harness: fake gateway, scenarios, log assertions |
@@ -335,7 +337,8 @@ gateway and a JVM being replaced still holds `listenPort`.
                         wait whatever that login outcome asked for
 
  _wait still unset → _ibcp_wait_interval: the remaining login cooldown, the
- retry interval while logins are capped, or G_LOGIN_WAIT
+ retry interval while logins are capped, or G_LOGIN_WAIT; then
+ _write_state_file publishes this cycle to $IBCP_HEALTH_FILE
 ```
 
 "Report" is `_ibcp_mark_unusable`: state, HTTP code, curl exit code, never the body.
@@ -602,6 +605,29 @@ apart: `NOT_ANSWERING` once is a start in progress, `NOT_ANSWERING` for
   minutes restarts forever; the cap question is settled alongside the login caps in
   `plan/09`.
 
+## Reporting what the session is doing
+
+The cycle knows the truth every interval, so an operator asking "is it logged in
+right now?" gets a file rather than a log search. `_write_state_file` runs at the
+bottom of every branch, before the wait, writing `status`, `http`, `session`,
+`sso_expires_at`, `login_refusals`, `login_stopped`, `gateway_pid`, `proxy` and an
+`updated` epoch to `$IBCP_HEALTH_FILE.tmp` and moving it into place, so a reader
+never sees a half file. A write that fails is ignored: the cycle's job is the
+session, not the report.
+
+- **Freshness before state.** `scripts/health.sh` fails on a file older than
+  `IBCP_HEALTH_MAX_AGE` (three session polls) before it looks at `status`, because
+  a loop that stopped is not a healthy container however good its last reading.
+  Exit 1 is the only non-zero exit; the reason is the printed line, which
+  `docker inspect` shows.
+- **It never probes IB.** A second prober would race the cycle for the same
+  session and double the request rate.
+- **The dockerfile's `--start-period=300s`** covers the install retries in
+  `manager.sh` plus a first login, so a slow start reports `starting`.
+- **Nothing secret.** State words, codes, a pid and IB's own session id: no
+  cookie, no body, no username, nothing derived from `$IB_PASSWORD`, because
+  `docker inspect` output ends up in tickets.
+
 ## Signals, waits, and shutdown
 
 ```
@@ -662,6 +688,9 @@ checks the log against `cases/NAME.expected`.
   container.
 - **Every case asserts the password never reached the log**, because that is the
   rule that is easiest to regress: `must-not: not-a-real-password`.
+- **`state:` asserts on the published file** rather than the log, which is what
+  the healthcheck actually reads: `happy` wants `status=AUTHENTICATED`,
+  `login-lockout-cap` wants `login_stopped=true`.
 - **Nothing here reaches the image.** `dockerfile` copies `scripts/` and the jar
   only, `python3` is deliberately not installed in it, and no case writes inside
   the repo, so `git status` stays clean after a run.

@@ -10,6 +10,8 @@ must-count: 5 logging in as devuser
 must: automated login is stopped after 5 refusals
 must: logins are blocked, so only the revival was attempted
 must: reviving the session with reauthenticate
+state: login_stopped=true
+state: login_refusals=5
 must-not: refusal 6 of 5
 must-not: not-a-real-password
 must-not: IB_PASSWORD

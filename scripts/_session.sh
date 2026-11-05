@@ -628,3 +628,32 @@ function _ibcp_check_proxy {
     fi
     return 0
 }
+
+
+function _write_state_file {
+    # Publish what this cycle knows, so "is it logged in right now?" is a file
+    # read rather than a log search. Through a temp name and moved, so a
+    # healthcheck arriving mid-write never reads a half file. Everything here is
+    # safe to publish: state words, codes, a pid, an account-free session id.
+    # Never a body, a cookie, a username, or anything from IB_PASSWORD.
+    #
+    # A cycle that cannot write the file is still a working cycle, hence the &&
+    # with no else.
+    local _tmp="$IBCP_HEALTH_FILE.tmp"
+    local _stopped=false
+    if _ibcp_login_blocked; then
+        _stopped=true
+    fi
+
+    {
+        printf 'updated=%s\n'        "$(date +%s)"
+        printf 'status=%s\n'         "$G_PROBE_STATE"
+        printf 'http=%s\n'           "$G_HTTP_CODE"
+        printf 'session=%s\n'        "${G_SESSION_ID:-unknown}"
+        printf 'sso_expires_at=%s\n' "${G_SSO_EXPIRES_AT:-}"
+        printf 'login_refusals=%s\n' "$G_LOGIN_REFUSALS"
+        printf 'login_stopped=%s\n'  "$_stopped"
+        printf 'gateway_pid=%s\n'    "$IBG_PID"
+        printf 'proxy=%s\n'          "$G_PROXY_STATE"
+    } >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$IBCP_HEALTH_FILE"
+}

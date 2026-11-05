@@ -27,7 +27,8 @@ scripts/
   manager.sh            entrypoint: timezone, proxy, install, hand off
   _env.sh               every default in the repo, in one place
   _utils.sh             printing, interruptible _sleep, process tree kill
-  _session.sh           probe, expiry, revival, ladder, unresponsive bound
+  _session.sh           probe, expiry, revival, ladder, bounds, state file
+  health.sh             HEALTHCHECK probe: reads the state file, sources nothing
   _run_socat.sh         published port -> localhost-only gateway
   _install_ibcp.sh      download, verify, unpack the gateway
   _run_ibcp.sh          config, start/stop, login, maintenance loop, cleanup
@@ -59,6 +60,13 @@ they are driven against a fake gateway with a scripted scenario, on the host's
 
 ```bash
 support/run_case.sh happy 20            # NAME [SECONDS]: prints PASS, exits 0
+```
+
+The health probe needs no harness: it only reads the state file.
+
+```bash
+printf 'status=AUTHENTICATED\nupdated=%s\n' "$(date +%s)" >/tmp/h1
+TERM= IBCP_HEALTH_FILE=/tmp/h1 scripts/health.sh          # ready, exits 0
 ```
 
 ```bash
@@ -110,6 +118,8 @@ docker run -d -p 15000:5000 -e TERM=xterm -e IB_TIMEZONE="America/New York" \
 | `IBCP_PROXY_LIMIT` | `3`, proxy restarts tried before the published port is given up on; `0` never gives up |
 | `IBCP_URL` | `http://localhost:$IBCP_LISTEN_PORT` |
 | `IBCP_COOKIE_JAR` | `/tmp/ibcpa.cookies.txt` |
+| `IBCP_HEALTH_FILE` | `/tmp/ibcpa.state`, what the cycle publishes for `health.sh` |
+| `IBCP_HEALTH_MAX_AGE` | `180`, how stale that file may get before the probe fails |
 | `IBCP_LOGIN_POLL_INTERVAL` | `5` |
 | `IBCP_SESSION_POLL_INTERVAL` | `60` |
 | `IBCP_SESSION_REFRESH_AHEAD` | `900` |
@@ -145,6 +155,11 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
 - `_info`/`_succeeded`/`_err` are `printf '%b'`, so call sites pass their own
   `\n` and need working terminfo data.
 - Keep `$IBCP_ARGS` unquoted: `"$IBCP_EXEC" $IBCP_ARGS`.
+- `_maintenance_cycle` writes the state file on every branch, before the wait, so
+  a stopped loop goes stale instead of reporting the last good reading forever.
+  `scripts/health.sh` reads that file and nothing else: it sources no library (no
+  terminal, so no `tput`), repeats the two `IBCP_HEALTH_*` defaults by hand, and
+  only ever sees state words, codes, a pid and a session id.
 - `_maintenance_cycle` recycles the gateway only by returning 1: a dead pid, an
   exhausted recovery ladder, or `IBCP_UNRESPONSIVE_LIMIT` cycles with no answer at
   all. Anything new that watches the session belongs in `_session.sh`, not in a pid

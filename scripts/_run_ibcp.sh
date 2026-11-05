@@ -275,6 +275,9 @@ function _maintenance_cycle {
         if [ -z "$_wait" ]; then
             _wait="$(_ibcp_wait_interval)"
         fi
+        # Every branch, before the wait, so the file is as fresh as the last probe
+        # and goes stale by itself if this loop ever stops.
+        _write_state_file
         _sleep "$_wait"
     done
 }
