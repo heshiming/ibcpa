@@ -1,0 +1,438 @@
+# How it works
+
+The mechanics behind [AGENTS.md](../AGENTS.md): what the manager does from
+start to stop, how login reaches IB, how the maintenance loop decides whether
+the session is usable, and the reasoning behind each rule an agent has to
+follow. Function names are the anchors here, not line numbers, since the line
+numbers move.
+
+- [Startup](#startup)
+- [Files and what each owns](#files-and-what-each-owns)
+- [Reachability](#reachability)
+- [Install](#install)
+- [Config rendering](#config-rendering)
+- [Login](#login)
+- [Maintenance and supervision](#maintenance-and-supervision)
+- [Session state](#session-state)
+- [Recovery endpoints that exist but are not wired yet](#recovery-endpoints-that-exist-but-are-not-wired-yet)
+- [Signals, waits, and shutdown](#signals-waits-and-shutdown)
+- [Gotchas, with the reason for each](#gotchas-with-the-reason-for-each)
+
+## Startup
+
+```
+manager.sh
+  ├── IB_TIMEZONE set? → ln -fs /usr/share/zoneinfo/… + dpkg-reconfigure tzdata
+  ├── source _env, _utils, _session, _run_socat, _install_ibcp, _run_ibcp
+  ├── _run_socat ................ fails soft: no proxy means localhost only
+  ├── _install_ibcp ............. up to 10 trials, 60s apart; gives up and exits
+  └── _run_ibcp
+        ├── _check_login_args ... missing/odd IB_* → G_LOGIN_FAILED, not fatal
+        ├── _generate_ibcp_conf
+        ├── trap INT TERM HUP → _shutdown_ibcp (exit 130)
+        ├── trap EXIT         → _cleanup_ibcp
+        └── while true: bin/run.sh $IBCP_ARGS &  IBG_PID=$!
+                          └── _maintenance_cycle ……… runs until it returns 1
+                                                    (the pid is gone)
+```
+
+Two things are deliberately not fatal at startup: no proxy, and no usable
+credentials. In both cases the gateway still starts and a human can log in
+through a browser, which is the only path left when IB wants a second factor.
+
+Sources are loaded in one order and every library also sources `_env.sh` and
+`_utils.sh` itself, so any file can be read on its own. Function bodies resolve
+names at call time, so `_session.sh` may call `_ibcp_request` even though
+`_run_ibcp.sh` is sourced after it.
+
+## Files and what each owns
+
+| File | Owns |
+|---|---|
+| `scripts/manager.sh` | timezone, sourcing, start socat, install retries, hand off to `_run_ibcp` |
+| `scripts/_env.sh` | every default in the repo, and `$IBCP_SCRIPT_DIR` used to find the jar |
+| `scripts/_utils.sh` | `_info`/`_succeeded`/`_err`, `_sleep`, `_kill_process_tree` |
+| `scripts/_session.sh` | the status probe, its classification, and the credential-free revival |
+| `scripts/_run_socat.sh` | the published port, started under `start-stop-daemon` |
+| `scripts/_install_ibcp.sh` | download, verify, unpack the gateway |
+| `scripts/_run_ibcp.sh` | conf rendering, process start/stop, login, maintenance loop, cleanup |
+| `java/…/IbcpLogin.java` | the SRP handshake and everything IB's login page does |
+| `java/build.sh` | the jar, pinned to bytecode 1.8 so a JRE is enough |
+
+`_wait_for_pid` and `repl` in `_utils.sh` are unused scaffolding.
+`_wait_for_pid` waits for a file rather than a pid and breaks on paths with
+spaces, so prefer `$(cat …)` loops like the one in `_run_socat.sh`.
+
+`$IBCP_DIR` is the gateway tree, not this repo. `$HOME_DIR` is a constant, and
+`IBCP_EXEC`, `IBCP_ZIP_FN`, `IBCP_CONF_NAME`, `SOCAT_PIDFILE` are plain
+assignments: they are not overridable from the environment on purpose.
+
+## Reachability
+
+The gateway binds localhost, and a container has to answer on a published port.
+socat bridges the gap without changing what the gateway thinks its client is.
+
+```
+   operator / client
+          │
+          ▼  docker -p 15000:5000
+   ┌──────────────────┐   socat TCP-LISTEN:$IBCP_PORT,fork,reuseaddr
+   │ container :5000  │──────────┐
+   └──────────────────┘          ▼
+                        localhost:5001  the gateway, still a localhost client
+```
+
+- `_run_socat` runs before installation, so the port is up before the gateway is.
+- Started with `sudo start-stop-daemon --background --make-pidfile`, because the
+  manager is PID 1 and must not own the proxy as a child.
+- `IBCP_PORT=off`, or `IBCP_PORT` equal to `IBCP_LISTEN_PORT`, turns the proxy
+  off, which is the right choice when something else publishes the port.
+- No socat on the host is a warning, not an error: `$IBCP_URL` still works from
+  inside the host.
+- The pidfile read loops with `cat` because a pid read the other way can come
+  back empty (see Gotchas).
+
+## Install
+
+`_install_ibcp` is idempotent and safe to retry, which is why `manager.sh`
+calls it up to ten times:
+
+```
+bin/run.sh exists? ── yes → done, nothing else runs
+        │ no
+        ▼
+sudo mkdir -p $IBCP_DIR; chown ibcp:ibcp
+        ▼
+zip already there? ── yes → reuse it        (a mount or a previous trial)
+        │ no
+        ▼
+curl -kfL $IBCP_DOWNLOAD_URL → $IBCP_DIR/clientportal.gw.zip
+        ▼
+unzip -tq  ── corrupt → delete the archive, return 1 → next trial re-downloads
+        ▼
+unzip -oq  ── failure → delete the archive, return 1
+        ▼
+bin/run.sh exists? ── yes → 0     no → 1
+```
+
+Ten trials sixty seconds apart is a network tolerance, not a restart policy:
+after the tenth the manager exits rather than start a gateway it cannot find.
+
+Side effect worth knowing: `_install_ibcp` `cd`s into `$IBCP_DIR` and never
+restores it. `_run_ibcp` cds there again on every loop, so it does not matter.
+
+## Config rendering
+
+`_generate_ibcp_conf` writes the gateway config from scratch, so the config
+files that ship inside the gateway tree are never used, and neither is any
+template in this repo.
+
+```
+IBCP_CONF_PATH (default /tmp/ibcpa.conf.yaml)
+        │
+        ├── absolute → used as-is
+        └── relative → taken under $IBCP_DIR
+        ▼
+IBCP_CONF_ABS ──────────────── the file an operator edits and inspects
+        │
+        │  is it inside $IBCP_DIR?
+        │     yes → it is also the gateway's copy
+        │     no  → IBCP_GATEWAY_CONF = $IBCP_DIR/root/$IBCP_CONF_NAME
+        ▼
+IBCP_CONF_ARG = the gateway copy, relative to $IBCP_DIR
+        ▼
+bin/run.sh forwards "--conf ../$IBCP_CONF_ARG"
+```
+
+Why the second copy: `bin/run.sh` turns the argument into `--conf ../ARG`, so
+the gateway can only open a real file inside its own tree. A path outside
+`$IBCP_DIR`, or a symlink to one, dies at startup with
+`IOException: Stream closed`. Both copies always carry identical text.
+
+Both files are compared against the rendered text and rewritten only when
+something differs, so a restart of a container with a mounted config does not
+touch mtimes. The comparison reads with `$(<file)`, which drops trailing blank
+lines: a file differing only in trailing blank lines is considered up to date.
+`_write_conf_text` writes directly and falls back to `sudo tee`, because the
+target can be owned by root.
+
+Rendered keys: `ip2loc`, `proxyRemoteSsl`, `proxyRemoteHost`, `listenPort`,
+`listenSsl`, `ccp`, `svcEnvironment`, `authDelay`, `portalBaseURL`,
+`serverOptions`, `cors`, `webApps`, `ips`. Only `listenPort` is derived from an
+environment variable. The shipped templates carry no session-lifetime key, and
+the drop-off is IB's upstream token lifetime, so no config value here can keep
+a session alive: that is the maintenance loop's job.
+
+## Login
+
+### What the manager does
+
+`_check_login_args` validates before anything starts: both credentials present,
+and `IB_LOGINTYPE` exactly `Live Trading` or `Paper Trading` (gateway
+`login_type` 1/2), where blank means "omit the parameter" and anything else is
+refused. A failure sets `G_LOGIN_FAILED` and the gateway still boots.
+
+`_login_ibcp` then runs the helper:
+
+```
+printf '%s\n%s\n' "$IB_USERNAME" "$IB_PASSWORD" | java $IBCP_JAVA_OPTS \
+    -jar "$IBCP_LOGIN_JAR" --url … --login-type … --timeout …
+```
+
+- Credentials on stdin only. In argv they sit in the process listing; in a URL
+  they land in the gateway log.
+- The helper's combined output is echoed line by line through `_info`, so the
+  log shows what IB answered. The helper only ever prints username, status, and
+  response bodies.
+- A missing jar is reported and sets `G_LOGIN_FAILED`: browser login stays
+  available. That is why the image builds the jar with `java/build.sh` and ships
+  it at the path `IBCP_LOGIN_JAR` defaults to (`../java/` next to `scripts/`).
+
+| Exit | Meaning | Manager reaction |
+|---|---|---|
+| 0 | logged in | wait `IBCP_LOGIN_POLL_INTERVAL`, then re-probe |
+| 1 | credentials refused | `G_LOGIN_FAILED`, no retry for `IBCP_LOGIN_RETRY_INTERVAL` |
+| 2 | second factor required | same as refused: an accepted password, but nothing to do but wait |
+| 3 | could not tell (transport, parsing, missing endpoint) | wait `IBCP_SESSION_POLL_INTERVAL`, retry as if still starting |
+
+Exit 1 and 2 are the two codes that can lock an account, so both stop the
+retry loop dead rather than trying again in 5 seconds.
+
+### What the helper does
+
+`ibcpa.IbcpLogin` replays, in order, exactly what the gateway's own login page
+does in a browser:
+
+```
+ 1  GET  /sso/Login?forwardTo=22&RL=1&ip2loc=US
+        opens the SSO session the handshake runs in
+ 2  POST /sso/Authenticator  ACTION=INIT&USER&A&RESP_TYPE=JSON&LOGIN_TYPE
+        A = g^a mod N, padded to a multiple of 8 hex digits
+        ← N, g, B, s, hash, proto, rsapub, paper
+        (a has to survive to step 3; hash must be SHA-1)
+ 3  POST /sso/Authenticator  ACTION=COMPLETEAUTH&USER&M1&EKX&…
+        M1 = SRP proof, SHA-1 over hex text
+        EKX = session key, RSA/PKCS#1 v1.5 under rsapub (exponent 3)
+        ← M2, which must equal the locally computed proof
+ 4  store XYZAB, XYZAB_AM.LOGIN, XYZAB_IBG.LOGIN = SHA1(pad(B,2)|pad(K,2))
+        Path=/sso, kept in memory
+ 5  POST /sso/Dispatcher  loginType
+        the call the gateway itself logs as "Client login succeeds"
+ 6  GET /v1/api/iserver/auth/status  up to 10 times, 2s apart
+        authenticated:true → exit 0
+```
+
+The load-bearing details:
+
+- **The cookies in step 4 are the session.** Without them the dispatcher answers
+  with the login page and nothing logs in.
+- **The dispatcher's redirect is never followed.** It runs out through the
+  portal and ends in a logout for anything that is not a browser.
+- **The digests are picky**, so the arithmetic mirrors `$IBCP_DIR/root/webapps`
+  (the login bundle) string for string: lowercase hex, `pad()` to multiples of
+  2 or 8 digits, SHA-1 over the hex *characters* rather than their byte values,
+  and the `N`/`g` the server sent rather than the built-in group. `multiplier`
+  depends on the `proto` the server sent.
+- A `paper:true` answer with `loginType=1` is refused locally, which is the
+  friendliest possible answer for that mistake.
+- HTTP 401/403 on the proof is read as "could not tell" (exit 3), not as a bad
+  password, because a 401 from IB's edge says nothing about credentials.
+- Step 6 exists because the dispatcher's success line is not the gateway's
+  verdict; the process is only ready when its own status endpoint agrees.
+- `IbcpLogin.java --debug` traces every request, cookie header, and response
+  body to stderr. IB's edge answers every path under `/v1/api/` with an empty
+  401 while no session exists, so a 401 there is not a credential failure.
+
+## Maintenance and supervision
+
+`_maintenance_cycle` is the whole supervisor. It never returns except when the
+gateway process is gone, and `_run_ibcp`'s loop starts a new one.
+
+```
+        ┌────────────────────── one cycle ──────────────────────────┐
+        │                                                           │
+ pid gone? ─ yes → return 1 → _run_ibcp restarts bin/run.sh         │
+        │ no                                                        │
+        ▼                                                           │
+ G_LOGIN_FAILED? ─ yes → no probe at all, wait ─────────────────────┤
+        │                 IBCP_LOGIN_RETRY_INTERVAL                 │
+        ▼ no                                                        │
+ _ibcp_probe  GET /v1/api/iserver/auth/status                       │
+        │                                                           │
+        ├── 4 NO_SESSION → _login_ibcp                              │
+        │        ├─ 0 ─→ wait IBCP_LOGIN_POLL_INTERVAL ─────────────┤
+        │        ├─ 1/2 → G_LOGIN_FAILED, wait 900s ────────────────┤
+        │        └─ 3 ─→ wait IBCP_SESSION_POLL_INTERVAL ───────────┤
+        ├── 0 AUTHENTICATED → log "ready" once, wait ───────────────┤
+        │                  IBCP_SESSION_POLL_INTERVAL               │
+        └── any other code → log state + http + curl rc,            │
+                             wait the login path's last wait ───────┘
+                             (default IBCP_LOGIN_POLL_INTERVAL)
+```
+
+- **Why the loop is not just a pid check.** A gateway process can be alive and
+  useless: logged out, logged in but `connected:false`, or blocked by a
+  competing session. `_maintenance_cycle` returns 1 on the pid only; a wedged
+  but living JVM is still not detected (see `plan/04`).
+- **Skipping the probe while `G_LOGIN_FAILED` is set is the point.** That flag
+  means a refusal or a second factor, so probing would only produce log noise,
+  and logging in again would spend another attempt against IB's lockout
+  counter. `G_LOGIN_FAILED` also survives a gateway restart on purpose: the
+  cooldown belongs to the account, not to the process.
+- **Logins wait 5s, a healthy session waits 60s, a refusal waits 900s.** The
+  three intervals are the loop's cost model: cheap while probing, patient once
+  ready, and never fast enough to trip a lockout.
+- **The body of a probe is never logged.** It carries `userInfo` and the session
+  id; only the state name, HTTP code, and curl exit code are printed.
+- `G_LOGIN_OK` exists so "gateway is ready" is logged on the transition, not
+  once a minute forever.
+
+### The probe
+
+`_ibcp_probe` is the only sensor, and `_ibcp_classify` turns one response into
+exactly one code. `GET /v1/api/iserver/auth/status` is the endpoint to trust:
+401 while the gateway holds no session, 200 carrying `authenticated`,
+`connected`, and `competing` once it holds one. Nothing else can tell those two
+apart: an authenticated gateway still answers 302 to `/sso/Login?...` for a
+client that carries no SSO cookies, which is exactly what a fresh poll looks
+like, and the documented `/v1/api/online-session/state` is gone (401
+unauthenticated, 404 authenticated).
+
+| Code | State | Means |
+|---|---|---|
+| 0 | `AUTHENTICATED` | usable: authenticated, connected, no competing session |
+| 1 | `NOT_AUTHENTICATED` | 200 without `authenticated:true`: a session IB no longer considers usable |
+| 2 | `COMPETING` | another client holds the session, so nothing this container sends gets through |
+| 3 | `NOT_CONNECTED` | authenticated upstream but not connected: already dead to traffic |
+| 4 | `NO_SESSION` | HTTP 401: nothing to log in over, and nothing to revive |
+| 5 | `EDGE_ERROR` | 500/502/503 from IB's edge: the upstream session is gone |
+| 6 | `NOT_ANSWERING` | curl itself failed, or no complete response (refused, timeout, empty reply) |
+| 7 | `UNEXPECTED` | any other HTTP code |
+
+Ordering in `_ibcp_classify` is load-bearing, transport first, then session,
+then IB's flags: curl leaves the body of the last successful poll in
+`$G_RESPONSE` when a later connection is refused, so a stale body would
+otherwise be read back as a live session.
+
+A missing flag counts as false, so a body that never carried one can only ever
+read as not ready. `_ibcp_probe` retries the request `IBCP_STATUS_RETRIES`
+times, a second apart, before reporting `NOT_ANSWERING`, so the worst case is
+two `IBCP_CURL_TIMEOUT` windows, which stays inside
+`IBCP_SESSION_POLL_INTERVAL`.
+
+`_ibcp_request` (the shared curl wrapper) follows redirects for `/v1/api/*`,
+carries the cookie jar, writes the body to `$G_RESPONSE`, and prints only the
+HTTP code. It adds `Content-Length: 0` to non-GET calls, and `-G` only when
+query parameters were passed, because `-G` on a POST would move the parameters
+into the URL and empty the body.
+
+## Session state
+
+| Global | Set by | Meaning |
+|---|---|---|
+| `IBG_PID` | `_run_ibcp` | the gateway's pid; the only thing supervision checks for liveness |
+| `G_RESPONSE` | `_run_ibcp` (a `mktemp` file) | where every curl writes its body, so bodies stay out of the log and out of argv |
+| `G_LOGIN_OK` | `_maintenance_cycle` | the last probe said ready, so "ready" is logged once |
+| `G_LOGIN_FAILED` | `_check_login_args`, `_login_ibcp` | account-level stop: probe and login are both skipped |
+| `G_LOGIN_WAIT` | `_login_ibcp` | how long the last login outcome asked the loop to wait |
+| `G_HTTP_CODE`, `G_PROBE_RC`, `G_PROBE_CODE`, `G_PROBE_STATE` | `_ibcp_probe` | the last probe, human-readable and machine-readable twins |
+| `G_SESSION_COOKIE` | nothing yet | see below |
+
+## Recovery endpoints that exist but are not wired yet
+
+Two functions in `_session.sh` have no caller. They are the rungs a recovery
+ladder needs, and they are the cheap ones: neither spends a password, so
+neither can lock an account.
+
+| Function | Call | What it answers |
+|---|---|---|
+| `_ibcp_revalidate` | `GET /v1/portal/sso/validate` | read-only, answers even after a logout; `RESULT` is a status *string* (`success`), so `_ibcp_json_positive` matches by value, not truthiness |
+| `_ibcp_reauthenticate` | `POST /v1/portal/iserver/reauthenticate?force=true` | revives a dropped session, because IB keeps the upstream session alive after the gateway logged the client out |
+
+Rules for whoever wires them:
+
+- Both go through `_ibcp_portal_request`, which never follows redirects and
+  never sends the cookie jar. Nothing under `/v1/portal/*` is ever followed:
+  the answer is a redirect into the portal, and that chain ends in a logout for
+  a client that is not a browser. A 2xx or 3xx is the whole signal that the
+  gateway took the call.
+- `reauthenticate` is accepted *before* IB considers the session restored, so
+  success is only ever what the next `_ibcp_probe` says after
+  `$IBCP_REAUTH_WAIT`. It also has to be tried *before* recycling the JVM,
+  because a restart is what destroys the session it depends on.
+- A 401 from `reauthenticate` is the expected answer when there is no session
+  left to revive, which is why it is logged as information and returns 1 rather
+  than being reported as a failure.
+- `_ibcp_portal_request` sends no cookies today, on the assumption that the
+  gateway authorises `/v1/portal/*` from the session it holds itself.
+  `G_SESSION_COOKIE` is the hook for that assumption: empty until a live gateway
+  answers those calls with 401, and if it ever has to carry the digest from
+  step 4 of the handshake, it stays in the supervising shell's memory and never
+  in a file, because it is a bearer credential for the gateway and is exactly as
+  long-lived as the session it protects.
+
+## Signals, waits, and shutdown
+
+```
+docker stop → SIGTERM to PID 1 (manager.sh)
+                 │
+                 ▼
+        _shutdown_ibcp → _cleanup_ibcp
+                 │   trap - INT TERM HUP EXIT   (no re-entry)
+                 │   _kill_ibcp: TERM the whole tree, up to 10s, then KILL
+                 │   rm -f $G_RESPONSE
+                 ▼
+              exit 130
+```
+
+- `_kill_process_tree` recurses through `pgrep -P` first: `bin/run.sh` is a
+  shell wrapping the JVM, and killing the shell would orphan the gateway holding
+  `listenPort`.
+- `_ibcp_is_running` treats a zombie as gone, since a reaped-later child would
+  otherwise look alive.
+- Every wait in the supervising path is `_sleep`, never a foreground `sleep`. A
+  foreground sleep holds traps until it returns, so `docker stop` would wait out
+  a whole poll interval, up to `IBCP_LOGIN_RETRY_INTERVAL`. `_sleep` backgrounds
+  a 1-second sleep and `wait`s for *that* pid, which is interruptible.
+  The pid is required: a bare `wait` also waits for the gateway, so with the
+  gateway alive no `_sleep` would ever return and the maintenance cycle would
+  stop after its first line without ever polling.
+- `_kill_ibcp` and the pidfile loop in `_run_socat.sh` use a plain `sleep`: they
+  are shutdown and startup paths, where holding a trap for ten seconds is fine.
+
+## Gotchas, with the reason for each
+
+- **Never echo `$IB_PASSWORD`.** Report username, status, and body only. It
+  travels to the login helper over stdin, never argv (process listing) and
+  never a URL (gateway log). The same rule is why probe bodies are never
+  logged: they carry `userInfo` and the session id.
+- **Body-less POSTs need `Content-Length: 0`**, or IB's edge answers 411 Length
+  Required. It must be *absent* otherwise: declaring it beside a real body makes
+  curl drop the body. Same trap with `-G`, which moves `--data-urlencode` into
+  the URL, so it empties a POST body and puts the password in the gateway log.
+- **Nothing that answers with a redirect into the portal is ever followed** with
+  `-L`: `/v1/portal/*`, the dispatcher's redirect, and logout. That chain ends
+  in a logout for a client that is not a browser.
+- **The login helper keeps its cookie jar in memory and keys cookies by path
+  only.** The gateway remaps upstream `Set-Cookie` lines, and a
+  `Domain=.ibkr.com` cookie would otherwise be dropped for a `localhost` client
+  along with the session the handshake just opened. For the same reason
+  `_ibcp_portal_request` sends an explicit `Cookie:` header instead of using
+  `IBCP_COOKIE_JAR`.
+- **The gateway only loads a real config file inside `$IBCP_DIR`.** See
+  [Config rendering](#config-rendering).
+- **Supervision is pid-only**, so a wedged but living JVM goes unnoticed.
+- **`_info`/`_succeeded`/`_err` are `printf '%b'`**, so call sites pass their own
+  `\n`, every escape is interpreted, and working `tput`/terminfo data is needed,
+  which is why the container sets `TERM=xterm`.
+- **`$(<file 2>/dev/null)` expands to nothing in bash 5.2** even when the file is
+  readable, so a pid read that way looks like a failed start. Use
+  `$(cat file 2>/dev/null)`.
+- **Keep `$IBCP_ARGS` unquoted** (`"$IBCP_EXEC" $IBCP_ARGS`) so it word-splits
+  into the arguments `run.sh` expects.
+- **Env names are a convention**: `IB_*` is runtime input from the operator,
+  `IBCP_*` is install paths and internal knobs such as `IBCP_URL`, `IBCP_PORT`
+  (the proxied port), timeouts, and poll intervals. Every new knob gets a default
+  in `_env.sh`.
+- **`_wait_for_pid` and `repl` are unused scaffolding**, and `_wait_for_pid` does
+  not do what its name says.
