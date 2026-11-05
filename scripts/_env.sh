@@ -21,6 +21,9 @@ IBCP_CURL_TIMEOUT="${IBCP_CURL_TIMEOUT:-30}"
 # cycle reports the gateway as not answering, so the worst case is two
 # IBCP_CURL_TIMEOUT windows, well inside IBCP_SESSION_POLL_INTERVAL.
 IBCP_STATUS_RETRIES="${IBCP_STATUS_RETRIES:-2}"
+# A revival is accepted before IB has actually put the session back, so the
+# probe that decides whether it worked has to wait first.
+IBCP_REAUTH_WAIT="${IBCP_REAUTH_WAIT:-15}"
 # IB logs a gateway in with an SRP handshake, which is big integer and RSA
 # arithmetic rather than bash, so it lives in java/ibcp-login.jar (java/build.sh
 # builds it) and runs on the same JRE the gateway already needs.

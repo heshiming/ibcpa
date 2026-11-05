@@ -1,12 +1,20 @@
 # Session state as the gateway's own status endpoint reports it. _run_ibcp.sh
 # owns the process; everything here is about whether IB still serves traffic
 # for the session that process holds, which is a different question and one a
-# pid check cannot answer.
+# pid check cannot answer. The one recovery that costs no credentials lives here
+# for the same reason: it is decided by that status endpoint, not by the process.
 
 G_PROBE_CODE=''
 G_PROBE_STATE=''
 G_HTTP_CODE=''
 G_PROBE_RC=''
+# The digest that marks a request as this container's own gateway client. Empty
+# today: the gateway is expected to authorise /v1/portal/* from the session it
+# holds itself, so nothing sets this until a live gateway answers those calls
+# with a 401. It is a bearer credential for the gateway, so it belongs in this
+# shell's memory and nowhere else, and it is already exactly as long-lived as the
+# session it protects: every handshake recomputes it and a restart ends both.
+G_SESSION_COOKIE=''
 
 
 function _ibcp_json_true {
@@ -17,6 +25,23 @@ function _ibcp_json_true {
         return 1
     fi
     grep -qE "\"$2\"[[:space:]]*:[[:space:]]*true" "$1"
+}
+
+
+function _ibcp_json_positive {
+    # The gateway spells "yes" two ways: auth/status answers with bare flags, so
+    # a field is true, while the portal's validate answers with a status string,
+    # so RESULT is "success". A status field has more than one spelling, so
+    # matching truthiness instead of a value would read "fail" as a live session.
+    # Absent file, absent field and the empty path all read as not positive,
+    # which also keeps grep from reading stdin and hanging a caller.
+    local _file="$1"
+    local _key="$2"
+    local _value="$3"
+    if [ -z "$_file" ] || [ ! -f "$_file" ]; then
+        return 1
+    fi
+    grep -qiE "\"$_key\"[[:space:]]*:[[:space:]]*(true|\"$_value\")" "$_file"
 }
 
 
@@ -123,4 +148,72 @@ function _ibcp_probe {
     G_PROBE_RC="$_rc"
 
     _ibcp_classify
+}
+
+
+function _ibcp_portal_request {
+    # /v1/portal/* hands back a redirect into the portal, and that chain ends in
+    # a logout for anything that is not a browser, so redirects are never
+    # followed here. Any 2xx or 3xx means the gateway took the call.
+    local _method="$1"
+    local _path="$2"
+    local -a _args=(
+        -s --max-time "$IBCP_CURL_TIMEOUT"
+        -o "$G_RESPONSE" -w '%{http_code}'
+        -X "$_method"
+    )
+    if [ "$_method" = POST ]; then
+        _args+=(-H "Content-Length: 0")
+    fi
+    if [ -n "$G_SESSION_COOKIE" ]; then
+        # An explicit header, not the jar: the gateway remaps upstream
+        # Set-Cookie lines with Domain=.ibkr.com, which curl drops for a
+        # localhost client along with the session the handshake opened.
+        _args+=(-H "Cookie: $G_SESSION_COOKIE")
+    fi
+    curl "${_args[@]}" "$IBCP_URL$_path"
+}
+
+
+function _ibcp_revalidate {
+    # Validate reports whether the SSO token the gateway holds still checks out.
+    # Read-only, and it answers after a logout, so it is the cheap probe of
+    # whether a revival is even possible. The body carries account info, so only
+    # the RESULT answer is ever reported.
+    local _code=''
+    _code=$(_ibcp_portal_request GET /v1/portal/sso/validate)
+    [ "$_code" = 200 ] && _ibcp_json_positive "$G_RESPONSE" RESULT success
+}
+
+
+function _ibcp_reauthenticate {
+    # IB keeps the upstream session alive after the gateway logged the client
+    # out, so one body-less POST pulls a dropped session back: no username, no
+    # password, no second factor, and so no account to lock. Only the ladder can
+    # say whether it is worth trying, and never after a gateway restart, which
+    # destroys the session this call depends on.
+    local _code=''
+
+    _info "• reviving the session with reauthenticate ...\n"
+    _code=$(_ibcp_portal_request POST /v1/portal/iserver/reauthenticate?force=true)
+    case "$_code" in
+        2*|3*) ;;
+        401)
+            # "Works only if there is an existing session", so a refusal is the
+            # expected answer rather than something to report: the caller is
+            # free to move on to a full login.
+            _info "  reauthenticate answered HTTP 401, so there is no session left to revive\n"
+            return 1 ;;
+        *)
+            # 000 means curl reached nothing at all, so this says only that the
+            # call was not taken, not that the session is gone.
+            _info "  reauthenticate was not accepted (HTTP $_code)\n"
+            return 1 ;;
+    esac
+
+    # The call is accepted long before IB considers the session back, so success
+    # is only ever what the next probe says.
+    _sleep "$IBCP_REAUTH_WAIT"
+    _ibcp_probe
+    [ "$G_PROBE_STATE" = AUTHENTICATED ]
 }

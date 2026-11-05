@@ -125,6 +125,24 @@ traces every request, cookie header, and response body to stderr. IB's edge
 answers every path under `/v1/api/` with an empty 401 while no session exists,
 so a 401 there says nothing about the credentials.
 
+`_ibcp_reauthenticate` (scripts/_session.sh) is the recovery that costs no
+credentials: IB keeps the upstream session alive after the gateway logged the
+client out, so one body-less
+`POST /v1/portal/iserver/reauthenticate?force=true` pulls it back. The call is
+accepted before IB considers the session restored, so success is only ever what
+the next `_ibcp_probe` says after `$IBCP_REAUTH_WAIT`, and a 401, meaning no
+session is left to revive, is the expected answer rather than an error.
+`_ibcp_revalidate` (`GET /v1/portal/sso/validate`) is the read-only cousin that
+answers even after a logout; its `RESULT` is a status string (`success`), not a
+flag, so it is matched by value. Neither has a caller yet: the recovery ladder is
+their first, and it has to try them before recycling the JVM, because a restart
+is what destroys the session they depend on. Both send no cookies, on the
+assumption that the gateway authorises `/v1/portal/*` from the session it holds
+itself. `G_SESSION_COOKIE` is that assumption's hook: empty until a live gateway
+says otherwise, and if it ever has to carry the digest from step 3 it stays in
+the supervising shell's memory and never in a file, since it is a bearer
+credential for the gateway.
+
 ## Gotchas
 
 - Never echo `$IB_PASSWORD`; report username, status, and body only. It travels
@@ -136,6 +154,10 @@ so a 401 there says nothing about the credentials.
   it must be absent otherwise: declaring it beside a real body makes curl drop
   the body. Same for `-G`, which moves `--data-urlencode` into the URL, so it
   empties a POST body and puts the password in the gateway log.
+- Nothing under `/v1/portal/*` is ever followed with `-L`: the answer is a
+  redirect into the portal, and that chain ends in a logout for a client that is
+  not a browser, which is the same trap the dispatcher's redirect is for the
+  login helper. A 2xx or 3xx is the whole signal that the gateway took the call.
 - The cookie jar of the login helper is in memory and its cookies are keyed by
   path only: the gateway remaps the upstream `Set-Cookie` lines, and a
   `Domain=.ibkr.com` cookie would otherwise be dropped for a `localhost` client
