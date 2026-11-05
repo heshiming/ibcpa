@@ -1,0 +1,10 @@
+# An accepted password is not a refusal: it counts toward nothing that can lock
+# the account, and the wait is the long fixed one because a browser is the only
+# way past a second factor.
+must: IB accepted the password for devuser but wants a second factor
+must-count: 1 logging in as devuser
+must-not: login was refused
+must-not: to avoid locking the account
+must-not: automated login stops
+must-not: not-a-real-password
+must-not: IB_PASSWORD

@@ -12,6 +12,7 @@ numbers move.
 - [Install](#install)
 - [Config rendering](#config-rendering)
 - [Login](#login)
+- [Pacing the handshakes](#pacing-the-handshakes)
 - [Maintenance and supervision](#maintenance-and-supervision)
 - [Session state](#session-state)
 - [The recovery ladder](#the-recovery-ladder)
@@ -31,7 +32,7 @@ manager.sh
   ├── _run_socat ................ fails soft: no proxy means localhost only
   ├── _install_ibcp ............. up to 10 trials, 60s apart; gives up and exits
   └── _run_ibcp
-        ├── _check_login_args ... missing/odd IB_* → G_LOGIN_FAILED, not fatal
+        ├── _check_login_args ... missing/odd IB_* → G_LOGIN_DISABLED, not fatal
         ├── _generate_ibcp_conf
         ├── trap INT TERM HUP → _shutdown_ibcp (exit 130)
         ├── trap EXIT         → _cleanup_ibcp
@@ -57,7 +58,7 @@ names at call time, so `_session.sh` may call `_ibcp_request` even though
 | `scripts/manager.sh` | timezone, sourcing, start socat, install retries, hand off to `_run_ibcp` |
 | `scripts/_env.sh` | every default in the repo, and `$IBCP_SCRIPT_DIR` used to find the jar |
 | `scripts/_utils.sh` | `_info`/`_succeeded`/`_err`, `_sleep`, `_kill_process_tree` |
-| `scripts/_session.sh` | the status probe, its classification, the credential-free revival, the competing-session logout, and the recovery ladder |
+| `scripts/_session.sh` | the status probe, its classification, the credential-free revival, the competing-session logout, the recovery ladder, and the login pacing |
 | `scripts/_run_socat.sh` | the published port, started and restarted under `start-stop-daemon` |
 | `scripts/_install_ibcp.sh` | download, verify, unpack the gateway |
 | `scripts/_run_ibcp.sh` | conf rendering, process start/stop, login, maintenance loop, cleanup |
@@ -186,7 +187,7 @@ a session alive: that is the maintenance loop's job.
 `_check_login_args` validates before anything starts: both credentials present,
 and `IB_LOGINTYPE` exactly `Live Trading` or `Paper Trading` (gateway
 `login_type` 1/2), where blank means "omit the parameter" and anything else is
-refused. A failure sets `G_LOGIN_FAILED` and the gateway still boots.
+refused. A failure sets `G_LOGIN_DISABLED` and the gateway still boots.
 
 `_login_ibcp` then runs the helper:
 
@@ -200,19 +201,20 @@ printf '%s\n%s\n' "$IB_USERNAME" "$IB_PASSWORD" | java $IBCP_JAVA_OPTS \
 - The helper's combined output is echoed line by line through `_info`, so the
   log shows what IB answered. The helper only ever prints username, status, and
   response bodies.
-- A missing jar is reported and sets `G_LOGIN_FAILED`: browser login stays
+- A missing jar is reported and sets `G_LOGIN_DISABLED`: browser login stays
   available. That is why the image builds the jar with `java/build.sh` and ships
   it at the path `IBCP_LOGIN_JAR` defaults to (`../java/` next to `scripts/`).
 
-| Exit | Meaning | Manager reaction |
-|---|---|---|
-| 0 | logged in | wait `IBCP_LOGIN_POLL_INTERVAL`, then re-probe |
-| 1 | credentials refused | `G_LOGIN_FAILED`, no retry for `IBCP_LOGIN_RETRY_INTERVAL` |
-| 2 | second factor required | same as refused: an accepted password, but nothing to do but wait |
-| 3 | could not tell (transport, parsing, missing endpoint) | wait `IBCP_SESSION_POLL_INTERVAL`, retry as if still starting |
+| Exit | Meaning | Counts toward the cap | Wait |
+|---|---|---|---|
+| 0 | logged in | resets the counters and the cooldown | `IBCP_LOGIN_POLL_INTERVAL`, then re-probe |
+| 1 | credentials refused (IB's own `reached_max_login_attempts` arrives here too) | yes | doubling from `IBCP_LOGIN_RETRY_INTERVAL` to `IBCP_LOGIN_RETRY_MAX` |
+| 2 | password accepted, second factor wanted | no | fixed `IBCP_2FA_RETRY_INTERVAL`, since retrying cannot supply a factor |
+| 3 | could not tell (transport, parsing, missing endpoint) | no | `IBCP_LOGIN_POLL_INTERVAL` × attempts, up to `IBCP_LOGIN_RETRY_INTERVAL` |
 
-Exit 1 and 2 are the two codes that can lock an account, so both stop the
-retry loop dead rather than trying again in 5 seconds.
+Only exit 1 is evidence about the password, so only exit 1 is paced as something
+that can lock an account: exit 2 means the password worked, and exit 3 means
+nothing at all was answered.
 
 ### What the helper does
 
@@ -259,6 +261,42 @@ The load-bearing details:
   body to stderr. IB's edge answers every path under `/v1/api/` with an empty
   401 while no session exists, so a 401 there is not a credential failure.
 
+## Pacing the handshakes
+
+One question, asked once per cycle: would another handshake be wasted or
+harmful? `_ibcp_login_blocked` answers it and is the only writer of
+`G_LOGIN_FAILED`, so a cooldown that has run out cannot leave the flag stuck
+set. It gates the handshake rung and nothing else.
+
+| Global | Written by | Meaning |
+|---|---|---|
+| `G_LOGIN_REFUSALS` | `_ibcp_note_refusal`, `_ibcp_note_login_ok` | refusals this container lifetime, bounded by `IBCP_LOGIN_MAX_ATTEMPTS` |
+| `G_LOGIN_COOLDOWN_UNTIL` | `_ibcp_note_refusal` | when the next handshake may run, as a deadline, so a long sleep cannot fall behind it |
+| `G_LOGIN_ATTEMPTS` | `_login_ibcp` | every attempt, counted only to grow the exit 3 wait |
+| `G_LOGIN_DISABLED` | `_check_login_args`, `_login_ibcp` | nothing can log in here at all: no credentials, no helper, an unusable login type |
+| `G_LOGIN_COOLDOWN` | `_ibcp_note_refusal` | how long the last refusal asked for, and what gets doubled next time |
+
+- **The cooldown doubles and is capped**, `IBCP_LOGIN_RETRY_INTERVAL` up to
+  `IBCP_LOGIN_RETRY_MAX`: a growing pause rather than a hammer, and never
+  silence. `IBCP_LOGIN_MAX_ATTEMPTS=0` keeps the doubling and never stops, which
+  is what this did before there was a cap.
+- **The refusal count belongs to the account, not to the process**, so it
+  survives a gateway restart, which is why the reset block in `_run_ibcp` leaves
+  the pacing alone. It does not survive a container restart, deliberately: IB's
+  own counter only a manual login resets, so the human restarting the container
+  is the human who should decide to try again. `compose.example.yaml` says so.
+- **A stopped password never stops a revival.** It carries no credential, so it
+  cannot lock anything, and a container that got a password wrong once still
+  recovers every session it holds. After the cap the ladder keeps running it,
+  saying once that a browser login is what resets IB's counter and then going
+  quiet.
+- **No handshake is ever attempted against a gateway that is not answering.**
+  That state has its own branch and cannot reach the ladder, so an attempt that
+  could not possibly be accepted never inflates a counter.
+- **The wait is asked for after the branch ran,** at the bottom of the loop, so
+  the refusal that just happened sets the sleep that follows it rather than
+  leaving the loop to notice a minute later.
+
 ## Maintenance and supervision
 
 `_maintenance_cycle` is the whole supervisor. It returns 1 in three cases and
@@ -274,8 +312,7 @@ gateway and a JVM being replaced still holds `listenPort`.
         │ no                                                           │
         ▼                                                              │
  _ibcp_probe  GET /v1/api/iserver/auth/status                          │
-        │  _wait = _ibcp_wait_interval  (the only reader of            │
-        │                                G_LOGIN_FAILED, G_LOGIN_WAIT) │
+        │  _wait unset: a branch that knows better sets it             │
         │                                                              │
         ├── AUTHENTICATED → ready once, read the countdown ────────────┤
         │   ├─ under IBCP_SESSION_REFRESH_AHEAD left → revive, wait    │
@@ -296,6 +333,9 @@ gateway and a JVM being replaced still holds `listenPort`.
                 ├─ IBCP_RECOVERY_LIMIT reached → _kill_ibcp, return 1  │
                 └─ _login_ibcp unless logins are blocked ──────────────┘
                         wait whatever that login outcome asked for
+
+ _wait still unset → _ibcp_wait_interval: the remaining login cooldown, the
+ retry interval while logins are capped, or G_LOGIN_WAIT
 ```
 
 "Report" is `_ibcp_mark_unusable`: state, HTTP code, curl exit code, never the body.
@@ -303,7 +343,7 @@ gateway and a JVM being replaced still holds `listenPort`.
 - **Why the loop is not just a pid check.** A gateway can be alive and useless:
   logged out, `connected:false`, blocked by a competing session, or serving no HTTP
   at all. The first three get a report and a rung; only the last one ends the process.
-- **The probe runs even while `G_LOGIN_FAILED` is set.** Skipping it used to block
+- **The probe runs even while logins are blocked.** Skipping it used to block
   the credential-free revival too, and meant a browser login by an operator was
   never noticed.
 - **The ladder is ordered by cost.** The revival spends no credential and goes
@@ -315,10 +355,13 @@ gateway and a JVM being replaced still holds `listenPort`.
   drop becomes a scheduled event rather than the next poll's surprise. No
   countdown, no action: see
   [Refreshing before the session drops](#refreshing-before-the-session-drops).
-- **One wait per cycle, read in one place.** Each branch sets `_wait` and the loop
-  sleeps it. `_ibcp_wait_interval` alone reads `G_LOGIN_FAILED` and `G_LOGIN_WAIT`:
-  logins `IBCP_LOGIN_POLL_INTERVAL`, a healthy session `IBCP_SESSION_POLL_INTERVAL`,
-  a refusal `IBCP_LOGIN_RETRY_INTERVAL`. `NOT_ANSWERING` takes the short one even
+- **One wait per cycle, read in one place.** A branch that knows what the next
+  poll is for sets `_wait`; the rest get it from `_ibcp_wait_interval` at the
+  bottom of the loop, after the branch ran, so a refusal's cooldown applies to
+  the cycle that earned it. That function alone reads the pacing: a cooldown
+  still running, the retry interval while logins are capped, otherwise
+  `G_LOGIN_WAIT` (a healthy session `IBCP_SESSION_POLL_INTERVAL`, an accepted
+  login `IBCP_LOGIN_POLL_INTERVAL`). `NOT_ANSWERING` takes the short one even
   with logins blocked, so the unresponsive counter keeps a predictable clock: three
   cycles at `IBCP_LOGIN_POLL_INTERVAL` is 15s of no answers, and the same three at
   `IBCP_SESSION_POLL_INTERVAL` is 3 minutes.
@@ -385,8 +428,10 @@ into the URL and empty the body.
 | `G_READY_REPORTED` | `_ibcp_mark_ready`, `_ibcp_mark_not_ready` | "ready" was logged for this session, so the line is an edge and not a status |
 | `G_RECOVERY_ATTEMPTS` | `_ibcp_recover`, `_ibcp_mark_ready` | failed rungs spent on this gateway, bounded by `IBCP_RECOVERY_LIMIT` |
 | `G_UNANSWERING` | `_ibcp_note_unanswering`, `_ibcp_mark_ready`, `_run_ibcp` | consecutive cycles with no answer at all, bounded by `IBCP_UNRESPONSIVE_LIMIT` |
-| `G_LOGIN_FAILED` | `_check_login_args`, `_login_ibcp` | account-level stop: probe and login are both skipped |
-| `G_LOGIN_WAIT` | `_login_ibcp`, the `COMPETING` branch | how long the last login outcome or a failed clear asked the loop to wait |
+| `G_LOGIN_DISABLED` | `_check_login_args`, `_login_ibcp` | no handshake is possible here: no credentials, no jar, or a bad `IB_LOGINTYPE` |
+| `G_LOGIN_FAILED` | `_ibcp_login_blocked` | the last answer to "would a handshake be wasted or harmful?", read by log lines and the state file |
+| `G_LOGIN_WAIT` | the `_ibcp_note_*` functions, the `COMPETING` branch | how long the last login outcome or a failed clear asked the loop to wait |
+| `G_LOGIN_REFUSALS`, `G_LOGIN_ATTEMPTS`, `G_LOGIN_COOLDOWN*` | see [Pacing the handshakes](#pacing-the-handshakes) | the refusal counter, the attempt counter, and the cooldown deadline |
 | `G_HTTP_CODE`, `G_PROBE_RC`, `G_PROBE_CODE`, `G_PROBE_STATE` | `_ibcp_probe` | the last probe, human-readable and machine-readable twins |
 | `G_SESSION_COOKIE` | nothing yet | see below |
 | `G_SSO_EXPIRES_AT` | `_ibcp_session_deadline`, `_run_ibcp` | when the SSO token runs out, as a deadline on this clock; empty means the gateway does not say |
@@ -406,7 +451,7 @@ the usual wait", or "the rungs are gone, recycle the gateway".
 | handshake | a password | `_login_ibcp` | the account, if repeated |
 | restart | the upstream session | `_kill_ibcp` then `return 1` | the revival, for this drop-off |
 
-`G_LOGIN_FAILED` gates the handshake and nothing else, so a container sitting on a
+`_ibcp_login_blocked` gates the handshake and nothing else, so a container sitting on a
 bad password still recovers the sessions it holds. The restart comes only after the
 revival failed `IBCP_RECOVERY_LIMIT` times, and that counter counts one gateway, so
 a restart cannot farm attempts against a session that is already gone.
@@ -434,7 +479,7 @@ Rules for anyone adding a rung:
   recycling the JVM, which is what destroys the session it depends on.
 - A 401 from `reauthenticate` is the expected answer when nothing is left to revive,
   so it is logged as information rather than as a failure.
-- A rung that spends a credential goes behind `G_LOGIN_FAILED`; one that spends
+- A rung that spends a credential goes behind `_ibcp_login_blocked`; one that spends
   nothing must not, or the container goes passive over something that cannot lock an
   account.
 - `_ibcp_portal_request` sends no cookies today, on the assumption that the gateway
@@ -510,17 +555,16 @@ another client's hold.
   problem. The branch sets `G_LOGIN_WAIT` to `IBCP_LOGIN_RETRY_INTERVAL` and stops,
   instead of looping login after login over a state no login can change. That loop is
   what costs the account.
-- **The back-off starts in the cycle that decided it.** `_wait` is worked out before
-  the branch runs, so the branch sets `_wait` as well as `G_LOGIN_WAIT`. Leaving it at
-  `IBCP_LOGIN_POLL_INTERVAL` would log the other client out a second time a few
-  seconds later and only then wait.
+- **The back-off starts in the cycle that decided it.** The branch sets `_wait` as
+  well as `G_LOGIN_WAIT`, so nothing shorter can win the cycle that just logged the
+  other client out.
 - **The probe is the verdict, not the logout's answer.** The call is answered before
   the competing hold is gone, and a gateway that refuses the call can still have
   dropped the client. So neither the HTTP code nor the status flag ends the branch,
   and both are still reported, because a 401 here is the open question about whether
   `logout` needs the session cookie.
-- **A competing session is not a refused password.** The branch never sets
-  `G_LOGIN_FAILED`, so a hold that clears can log in on the same cycle, and it spends
+- **A competing session is not a refused password.** The branch never touches the
+  login pacing, so a hold that clears can log in on the same cycle, and it spends
   neither `G_RECOVERY_ATTEMPTS` nor `G_UNANSWERING`: this state gets an actuator, not
   a rung against a limit.
 

@@ -113,7 +113,10 @@ docker run -d -p 15000:5000 -e TERM=xterm -e IB_TIMEZONE="America/New York" \
 | `IBCP_LOGIN_POLL_INTERVAL` | `5` |
 | `IBCP_SESSION_POLL_INTERVAL` | `60` |
 | `IBCP_SESSION_REFRESH_AHEAD` | `900` |
-| `IBCP_LOGIN_RETRY_INTERVAL` | `900` |
+| `IBCP_LOGIN_RETRY_INTERVAL` | `900`, and the start of the doubling |
+| `IBCP_LOGIN_RETRY_MAX` | `7200`, the most one refusal can make the loop wait |
+| `IBCP_LOGIN_MAX_ATTEMPTS` | `5`, refusals before automated login stops; `0` never stops |
+| `IBCP_2FA_RETRY_INTERVAL` | `3600`, after a password IB accepted but cannot use yet |
 | `IBCP_CURL_TIMEOUT` | `30` |
 | `IBCP_STATUS_RETRIES` | `2` |
 | `IBCP_REAUTH_WAIT` | `15` |
@@ -151,7 +154,12 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
   401 means the gateway is fine and IB or the session is not, so counting it would
   recycle a healthy JVM straight through an IB outage.
 - Revival, then login, then a restart, in that order. A restart destroys the
-  upstream session `reauthenticate` needs, and `G_LOGIN_FAILED` gates logins only.
+  upstream session `reauthenticate` needs, and `_ibcp_login_blocked` gates logins
+  only: a stopped password never stops a revival, which cannot lock anything.
+- Only helper exit 1 is a refusal. Exit 2 is a password IB accepted and exit 3
+  means nothing was answered, so neither counts toward `IBCP_LOGIN_MAX_ATTEMPTS`.
+  The pacing lives in the supervising shell, so recycling the gateway resets the
+  session and not the cooldown or the refusal count.
 - A competing session is cleared by `POST /v1/api/logout`, which disconnects
   whoever else holds that login: that is deliberate, so `IBCP_LOGOUT_ON_COMPETING=off`
   turns it off, and a clear that did not work backs off for

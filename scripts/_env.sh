@@ -26,6 +26,16 @@ IBCP_SESSION_POLL_INTERVAL="${IBCP_SESSION_POLL_INTERVAL:-60}"
 # to leave the ladder to discover the drop, which is what it is for.
 IBCP_SESSION_REFRESH_AHEAD="${IBCP_SESSION_REFRESH_AHEAD:-900}"
 IBCP_LOGIN_RETRY_INTERVAL="${IBCP_LOGIN_RETRY_INTERVAL:-900}"
+# A refusal doubles the wait above, up to here, so the pacing grows without a
+# container ever going silent for good.
+IBCP_LOGIN_RETRY_MAX="${IBCP_LOGIN_RETRY_MAX:-7200}"
+# Refusals one container lifetime tolerates before it stops spending passwords and
+# leaves the account to a human with a browser. 0 means never stop, which is what
+# this did before there was a cap: the doubling cooldown alone keeps the pacing.
+IBCP_LOGIN_MAX_ATTEMPTS="${IBCP_LOGIN_MAX_ATTEMPTS:-5}"
+# A second factor is wanted, and retrying cannot supply one, so this is a fixed
+# wait rather than a doubling one. It is not a refusal: IB accepted the password.
+IBCP_2FA_RETRY_INTERVAL="${IBCP_2FA_RETRY_INTERVAL:-3600}"
 IBCP_CURL_TIMEOUT="${IBCP_CURL_TIMEOUT:-30}"
 # A status probe that gets nothing back is tried again a second later before the
 # cycle reports the gateway as not answering, so the worst case is two

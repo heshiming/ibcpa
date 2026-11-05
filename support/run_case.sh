@@ -129,6 +129,15 @@ while IFS= read -r line; do
             hits=$(grep -cF -- "$pattern" "$LOG")
             [ "$hits" = 1 ]
             report "$line (seen $hits)" $? ;;
+        'must-count: '*)
+            # For "exactly this many, and not one more": a cap that lets a sixth
+            # attempt through still matches every must-once there is.
+            rest="${line#must-count: }"
+            want="${rest%% *}"
+            pattern="${rest#* }"
+            hits=$(grep -cF -- "$pattern" "$LOG")
+            [ "$hits" = "$want" ]
+            report "$line (seen $hits)" $? ;;
         'must-not: '*)
             pattern="${line#must-not: }"
             if grep -qF -- "$pattern" "$LOG"; then

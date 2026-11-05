@@ -1,5 +1,4 @@
 G_RESPONSE=''
-G_LOGIN_FAILED=''
 
 
 function _ibcp_request {
@@ -56,14 +55,14 @@ function _login_ibcp {
     _login_type=$(_ibcp_login_type_value "$IB_LOGINTYPE")
     if [ $? -ne 0 ]; then
         _err "• IB_LOGINTYPE must be exactly \"Live Trading\" or \"Paper Trading\" (got: $IB_LOGINTYPE).\n"
-        G_LOGIN_FAILED=true
+        G_LOGIN_DISABLED=true
         return 1
     fi
 
     if [ ! -f "$IBCP_LOGIN_JAR" ]; then
         _err "• the login helper $IBCP_LOGIN_JAR is missing (java/build.sh builds it),\n"
         _err "  so only a browser login at $IBCP_URL is possible.\n"
-        G_LOGIN_FAILED=true
+        G_LOGIN_DISABLED=true
         return 1
     fi
 
@@ -73,6 +72,7 @@ function _login_ibcp {
     # process listing, and in a URL they would land in the gateway log.
     local _out=''
     local _rc=0
+    G_LOGIN_ATTEMPTS=$((G_LOGIN_ATTEMPTS + 1))
     _out=$(printf '%s\n%s\n' "$IB_USERNAME" "$IB_PASSWORD" | \
         "$IBCP_JAVA_BIN" $IBCP_JAVA_OPTS -jar "$IBCP_LOGIN_JAR" \
             --url "$IBCP_URL" --login-type "$_login_type" --timeout "$IBCP_CURL_TIMEOUT" 2>&1)
@@ -83,21 +83,29 @@ function _login_ibcp {
         [ -n "$_line" ] && _info "  $_line\n"
     done <<< "$_out"
 
+    # Four answers, and only one of them is about the password. Exit 1 is IB
+    # refusing the credentials (including its own reached_max_login_attempts), so
+    # it is the only one that counts toward the cap. Exit 2 means the password was
+    # accepted and a factor is wanted, which cannot lock anything further. Exit 3
+    # means nothing was answered, which is not evidence of anything.
     case "$_rc" in
         0)
             _succeeded "• login accepted, waiting for the session to settle ...\n"
-            G_LOGIN_WAIT="$IBCP_LOGIN_POLL_INTERVAL"
-            return 0 ;;
-        1|2)
+            _ibcp_note_login_ok ;;
+        1)
             _err "• login was refused for $IB_USERNAME, see the helper lines above.\n"
-            _err "• not retrying for $IBCP_LOGIN_RETRY_INTERVAL s to avoid locking the account.\n"
-            G_LOGIN_FAILED=true
-            return 1 ;;
+            _ibcp_note_refusal ;;
+        2)
+            _ibcp_note_second_factor ;;
+        *)
+            _err "• login did not complete (login helper exit $_rc), see the helper lines above.\n"
+            _ibcp_note_unknown ;;
     esac
 
-    _err "• login did not complete (login helper exit $_rc), see the helper lines above.\n"
-    G_LOGIN_WAIT="$IBCP_SESSION_POLL_INTERVAL"
-    return 1
+    # Ask last, so the flag the log lines and the state file report is the answer
+    # for the outcome that just happened rather than the one before it.
+    _ibcp_login_blocked
+    [ "$_rc" = 0 ]
 }
 
 
@@ -158,7 +166,10 @@ function _maintenance_cycle {
 
     # One probe, one branch, one wait per cycle: each branch sets _wait and the loop
     # sleeps it at the bottom, where a docker stop can interrupt it.
-    local _wait="$IBCP_LOGIN_POLL_INTERVAL"
+    # One wait per cycle. A branch that knows better sets _wait itself; the rest
+    # get the pacing asked for at the bottom, after the branch ran, which is what
+    # lets a refusal's cooldown apply to the cycle that earned it.
+    local _wait=''
     local _rc=0
     while true; do
         if ! _ibcp_is_running "$IBG_PID"; then
@@ -166,10 +177,10 @@ function _maintenance_cycle {
             return 1
         fi
 
-        # The probe runs whatever G_LOGIN_FAILED says: a refused password stops
+        # The probe runs whatever the login pacing says: a refused password stops
         # this container spending more passwords, it does not stop it looking.
         _ibcp_probe
-        _wait="$(_ibcp_wait_interval)"
+        _wait=''
 
         case "$G_PROBE_STATE" in
             AUTHENTICATED)
@@ -193,9 +204,13 @@ function _maintenance_cycle {
                 _ibcp_check_proxy ;;
             NO_SESSION)
                 # IB's 401: nothing to revive, so straight to the handshake, when
-                # the handshake is allowed to run at all.
+                # the handshake is allowed to run at all. A gateway that is not
+                # answering never reaches this branch, which is what keeps an
+                # attempt that cannot possibly be accepted off the counters.
                 _ibcp_mark_unusable
-                if [ "$G_LOGIN_FAILED" != true ]; then
+                if _ibcp_login_blocked; then
+                    _ibcp_report_login_stopped
+                else
                     _login_ibcp
                 fi ;;
             COMPETING)
@@ -209,10 +224,10 @@ function _maintenance_cycle {
                     else
                         # A second gateway on these credentials is an operator
                         # problem, not a retry problem, so back off instead of
-                        # hammering. The wait is set for this cycle as well as
-                        # G_LOGIN_WAIT, because the interval was worked out before the
-                        # logout ran: leaving it would log the other client out again
-                        # a few seconds later.
+                        # hammering. _wait is set for this cycle as well as
+                        # G_LOGIN_WAIT for later ones: this branch decided the
+                        # back-off, and a login cooldown still running would
+                        # otherwise be the shorter wait.
                         _err "• the competing session is still there after logging out.\n"
                         _err "  if another gateway or terminal is logged in as $IB_USERNAME,\n"
                         _err "  this will not resolve on its own.\n"
@@ -257,6 +272,9 @@ function _maintenance_cycle {
                 fi ;;
         esac
 
+        if [ -z "$_wait" ]; then
+            _wait="$(_ibcp_wait_interval)"
+        fi
         _sleep "$_wait"
     done
 }
@@ -364,7 +382,7 @@ MSG="---------------------------------------------------
     _info "$MSG"
 
     if ! _check_login_args; then
-        G_LOGIN_FAILED=true
+        G_LOGIN_DISABLED=true
     fi
 
     _generate_ibcp_conf || return 1
@@ -384,8 +402,8 @@ MSG="---------------------------------------------------
         _maintenance_cycle
 
         # The gateway is being replaced, so everything that described its session
-        # goes with it. G_LOGIN_FAILED deliberately survives: the cooldown belongs
-        # to the account, not to the process.
+        # goes with it. The login pacing deliberately survives: the cooldown and
+        # the refusal count belong to the account, not to the process.
         G_READY_REPORTED=''
         G_RECOVERY_ATTEMPTS=0
         G_UNANSWERING=0

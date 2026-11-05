@@ -1,0 +1,15 @@
+# The cap is the whole case: the cooldown doubles, the stop line is said once,
+# no sixth attempt happens even across a gateway restart, and the credential-free
+# revival carries on regardless.
+must: not retrying login for 2 s (refusal 1 of 5)
+must: not retrying login for 4 s (refusal 2 of 5)
+must: not retrying login for 8 s (refusal 3 of 5)
+must-once: 5 refusals for devuser, so automated login stops
+must-once: log in through a browser at
+must-count: 5 logging in as devuser
+must: automated login is stopped after 5 refusals
+must: logins are blocked, so only the revival was attempted
+must: reviving the session with reauthenticate
+must-not: refusal 6 of 5
+must-not: not-a-real-password
+must-not: IB_PASSWORD

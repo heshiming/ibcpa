@@ -1,0 +1,11 @@
+# "Could not tell" is not a refusal, so nothing counts toward the cap and the
+# wait just grows to the retry interval and stops there, because trying again at
+# once against a gateway that is not ready is what costs an account.
+must: login did not complete (login helper exit 3)
+must: logging in as devuser
+must-not: login was refused
+must-not: to avoid locking the account
+must-not: refusal 1 of 5
+must-not: cooling down
+must-not: not-a-real-password
+must-not: IB_PASSWORD

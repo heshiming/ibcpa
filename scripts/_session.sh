@@ -31,6 +31,22 @@ G_UNANSWERING=0
 # than a setup that is broken: the ladder then discovers drops as usual.
 G_SSO_EXPIRES_AT=''
 G_SESSION_ID=''
+# Login pacing, kept apart on purpose: only IB refusing the credentials counts
+# toward the cap, because only that can lock the account. They live in the
+# supervising shell, not in the gateway, so a recycle cannot reset them and a
+# cooldown is a deadline rather than something a restart can fall behind.
+#
+# G_LOGIN_FAILED is what _ibcp_login_blocked answered last time it was asked: the
+# log lines and the state file read the answer, the code reads the function.
+G_LOGIN_FAILED=''
+G_LOGIN_DISABLED=''
+G_LOGIN_REFUSALS=0
+G_LOGIN_ATTEMPTS=0
+G_LOGIN_COOLDOWN=''
+G_LOGIN_COOLDOWN_UNTIL=''
+# What the last login outcome, or a competing clear that did not work, asked the
+# loop to wait before it looks again.
+G_LOGIN_WAIT=''
 # What the published port is doing, for anyone reading the state file. The cycle
 # only looks at it on a cycle where the gateway is known good, which is what makes
 # "gateway yes, proxy no" a fact rather than a guess.
@@ -359,23 +375,149 @@ function _ibcp_refresh_due {
 }
 
 
-function _ibcp_wait_interval {
-    # The only place G_LOGIN_FAILED and G_LOGIN_WAIT are read, so no branch can
-    # forget them and poll a refused account every few seconds. A refusal belongs
-    # to the account, not to the process, so its cooldown is the retry interval.
-    if [ "$G_LOGIN_FAILED" = true ]; then
-        printf '%s\n' "$IBCP_LOGIN_RETRY_INTERVAL"
+function _ibcp_login_capped {
+    # True when another handshake would be spent against a stop already in
+    # effect: either nothing can be logged in at all (no credentials, no helper,
+    # an unusable login type), or IB has refused this password often enough that
+    # only a human, in a browser, should decide to try again.
+    if [ "$G_LOGIN_DISABLED" = true ]; then
         return 0
+    fi
+    [ "$IBCP_LOGIN_MAX_ATTEMPTS" -gt 0 ] && \
+        [ "$G_LOGIN_REFUSALS" -ge "$IBCP_LOGIN_MAX_ATTEMPTS" ]
+}
+
+
+function _ibcp_login_blocked {
+    # The one question the pacing answers, and the only writer of G_LOGIN_FAILED,
+    # so a cooldown that has run out cannot leave the flag stuck set. It gates
+    # handshakes and nothing else: the revival carries no password, so it can
+    # neither lock an account nor be worth blocking, and a container that got a
+    # password wrong once still recovers the sessions it already holds.
+    if _ibcp_login_capped; then
+        G_LOGIN_FAILED=true
+        return 0
+    fi
+    if [ -n "$G_LOGIN_COOLDOWN_UNTIL" ] && \
+        [ "$(date +%s)" -lt "$G_LOGIN_COOLDOWN_UNTIL" ]; then
+        G_LOGIN_FAILED=true
+        return 0
+    fi
+    G_LOGIN_FAILED=''
+    return 1
+}
+
+
+function _ibcp_login_cap_text {
+    if [ "$IBCP_LOGIN_MAX_ATTEMPTS" -gt 0 ]; then
+        printf '%s\n' "$IBCP_LOGIN_MAX_ATTEMPTS"
+    else
+        printf '%s\n' 'no cap'
+    fi
+}
+
+
+function _ibcp_note_login_ok {
+    # An accepted handshake ends the streak, the cooldown, and the reason to be
+    # quiet about either.
+    G_LOGIN_REFUSALS=0
+    G_LOGIN_ATTEMPTS=0
+    G_LOGIN_COOLDOWN=''
+    G_LOGIN_COOLDOWN_UNTIL=''
+    G_LOGIN_WAIT="$IBCP_LOGIN_POLL_INTERVAL"
+}
+
+
+function _ibcp_note_refusal {
+    # IB refused the credentials, which is the one outcome that can lock the
+    # account and so the only one that counts. The wait doubles from
+    # IBCP_LOGIN_RETRY_INTERVAL to IBCP_LOGIN_RETRY_MAX: a growing pause rather
+    # than a hammer, and never silence.
+    G_LOGIN_REFUSALS=$((G_LOGIN_REFUSALS + 1))
+
+    if _ibcp_login_capped; then
+        # Said once, then quiet: the revival keeps running every cycle whatever
+        # this says, so the container still recovers what it holds.
+        _err "• $G_LOGIN_REFUSALS refusals for $IB_USERNAME, so automated login stops.\n"
+        _err "  log in through a browser at $IBCP_URL to reset IB's counter, then restart this container.\n"
+        G_LOGIN_COOLDOWN_UNTIL=''
+        G_LOGIN_WAIT="$IBCP_LOGIN_RETRY_INTERVAL"
+        return
+    fi
+
+    G_LOGIN_COOLDOWN="${G_LOGIN_COOLDOWN:-$IBCP_LOGIN_RETRY_INTERVAL}"
+    if [ "$G_LOGIN_REFUSALS" -gt 1 ]; then
+        G_LOGIN_COOLDOWN=$(( G_LOGIN_COOLDOWN * 2 ))
+        if [ "$IBCP_LOGIN_RETRY_MAX" -gt 0 ] && \
+            [ "$G_LOGIN_COOLDOWN" -gt "$IBCP_LOGIN_RETRY_MAX" ]; then
+            G_LOGIN_COOLDOWN="$IBCP_LOGIN_RETRY_MAX"
+        fi
+    fi
+    G_LOGIN_COOLDOWN_UNTIL=$(( $(date +%s) + G_LOGIN_COOLDOWN ))
+    G_LOGIN_WAIT="$G_LOGIN_COOLDOWN"
+    _err "• not retrying login for $G_LOGIN_COOLDOWN s (refusal $G_LOGIN_REFUSALS of $(_ibcp_login_cap_text)) to avoid locking the account.\n"
+}
+
+
+function _ibcp_note_second_factor {
+    # IB accepted the password, so this is not a refusal and counts as nothing.
+    # Nothing here can supply a factor either, so the wait is long and fixed, and
+    # a browser is the only way through.
+    G_LOGIN_WAIT="$IBCP_2FA_RETRY_INTERVAL"
+    _err "• IB accepted the password for $IB_USERNAME but wants a second factor,\n"
+    _err "  so only a browser login at $IBCP_URL can continue, not before $IBCP_2FA_RETRY_INTERVAL s.\n"
+}
+
+
+function _ibcp_note_unknown {
+    # The helper could not tell what happened, which is no evidence about the
+    # password at all: it counts as an attempt, so the wait grows to the retry
+    # interval and stops there, and it never counts toward the cap.
+    local _wait=$(( IBCP_LOGIN_POLL_INTERVAL * G_LOGIN_ATTEMPTS ))
+    if [ "$_wait" -gt "$IBCP_LOGIN_RETRY_INTERVAL" ]; then
+        _wait="$IBCP_LOGIN_RETRY_INTERVAL"
+    fi
+    G_LOGIN_WAIT="$_wait"
+}
+
+
+function _ibcp_report_login_stopped {
+    # Why nothing was attempted, said in the branch that would have attempted it.
+    # A cap is an operator problem and names the fix; a cooldown is a clock.
+    if [ "$G_LOGIN_DISABLED" = true ]; then
+        _info "• nothing can log in automatically here, so only a browser login at $IBCP_URL is possible ...\n"
+    elif _ibcp_login_capped; then
+        _err "• automated login is stopped after $G_LOGIN_REFUSALS refusals, so only a browser login at $IBCP_URL can fix this ...\n"
+    else
+        _info "• logins are cooling down, so nothing was attempted ...\n"
+    fi
+}
+
+
+function _ibcp_wait_interval {
+    # The only place the pacing is read, so no branch can forget it and poll a
+    # refused account every few seconds. Asking it also refreshes G_LOGIN_FAILED,
+    # which is how a cooldown that has run out stops being reported as one.
+    if _ibcp_login_blocked; then
+        if _ibcp_login_capped; then
+            printf '%s\n' "$IBCP_LOGIN_RETRY_INTERVAL"
+            return 0
+        fi
+        local _left=$(( G_LOGIN_COOLDOWN_UNTIL - $(date +%s) ))
+        if [ "$_left" -gt 0 ]; then
+            printf '%s\n' "$_left"
+            return 0
+        fi
     fi
     printf '%s\n' "${G_LOGIN_WAIT:-$IBCP_LOGIN_POLL_INTERVAL}"
 }
 
 
 function _ibcp_recover {
-    # The ladder, cheapest rung first. Revival is never gated by G_LOGIN_FAILED: a
-    # refused password must not stop this container recovering a session it already
-    # holds, and a revival cannot lock anything. Recycling is always last, because a
-    # restart destroys the upstream session reauthenticate needs.
+    # The ladder, cheapest rung first. Revival is never gated by the login pacing:
+    # a refused password must not stop this container recovering a session it
+    # already holds, and a revival cannot lock anything. Recycling is always last,
+    # because a restart destroys the upstream session reauthenticate needs.
     #
     # Returns 0 when the session came back, 1 to keep the usual wait, 2 when the
     # rungs are exhausted and the gateway has to go. Never sleeps, so no rung can
@@ -392,8 +534,12 @@ function _ibcp_recover {
         return 2
     fi
 
-    if [ "$G_LOGIN_FAILED" = true ]; then
+    if _ibcp_login_blocked; then
+        # The revival still ran, and still runs every cycle: it carries no
+        # password, so neither a cooldown nor the cap can make it the wrong thing
+        # to try on a session this container already holds.
         _info "• logins are blocked, so only the revival was attempted ($G_RECOVERY_ATTEMPTS of $IBCP_RECOVERY_LIMIT) ...\n"
+        _ibcp_report_login_stopped
         return 1
     fi
 
