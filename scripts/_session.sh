@@ -38,6 +38,13 @@ G_SSO_SECONDS_LEFT=''
 # True once a refresh has been measured to leave that lifetime where it was,
 # which retires the ask for this gateway rather than repeating it every poll.
 G_REFRESH_INEFFECTIVE=''
+# What the log already said about the countdown: the session it named, when it
+# named it, and whether the window was already inside the refresh margin at that
+# point. A countdown is a state, so only its edges are worth a line, and these three
+# are what make a reading recognisable as one rather than as news.
+G_LOGGED_SESSION_ID=''
+G_LOGGED_DEADLINE_AT=''
+G_LOGGED_LOW=''
 # Login pacing, kept apart on purpose: only IB refusing the credentials counts
 # toward the cap, because only that can lock the account. They live in the
 # supervising shell, not in the gateway, so a recycle cannot reset them and a
@@ -311,8 +318,10 @@ function _ibcp_mark_ready {
 
 function _ibcp_mark_not_ready {
     # Every cycle that is not AUTHENTICATED clears the flag, so the next recovery
-    # announces itself again.
+    # announces itself again. So is the countdown's memory: a session that came back
+    # is worth naming once more even when it came back with the same id.
     G_READY_REPORTED=''
+    G_LOGGED_SESSION_ID=''
 }
 
 
@@ -370,7 +379,56 @@ function _ibcp_session_deadline {
     # have eleven digits. So the deadline is dated from the clock at the read.
     G_SSO_SECONDS_LEFT=$(( _ms / 1000 ))
     G_SSO_EXPIRES_AT=$(( $(date +%s) + G_SSO_SECONDS_LEFT ))
+    _ibcp_report_deadline
+    return 0
+}
+
+
+function _ibcp_report_deadline {
+    # The countdown is a state rather than an event, so what reaches the log is its
+    # edges and one pulse: a session this shell has not named yet, the moment the
+    # window is small enough that the refresh margin is the interesting fact about
+    # it, and at most one repetition per IBCP_SESSION_LOG_INTERVAL for anyone who
+    # reads the log as a heartbeat. What does not reach it is the run-down in
+    # between, which over a live paper account was a line every poll for an hour:
+    # sixty lines of the same window read a minute poorer, in a session that was
+    # working. What the window is right now is sso_expires_at in the state file,
+    # which is where that question belongs.
+    local _now=''
+    local _low=''
+    local _report=false
+
+    _now=$(date +%s)
+    if [ "$IBCP_SESSION_REFRESH_AHEAD" -gt 0 ] && \
+        [ -n "$G_SSO_EXPIRES_AT" ] && \
+        [ "$G_SSO_EXPIRES_AT" -le $(( _now + IBCP_SESSION_REFRESH_AHEAD )) ]; then
+        _low=true
+    fi
+    if [ "$_low" != true ] && [ "$G_LOGGED_LOW" = true ]; then
+        # A longer window than the one last reported, so the next run-down is news
+        # again even when the session kept its id.
+        G_LOGGED_LOW=''
+    fi
+
+    if [ "$G_SESSION_ID" != "$G_LOGGED_SESSION_ID" ]; then
+        _report=true
+    elif [ "$_low" = true ] && [ "$G_LOGGED_LOW" != true ]; then
+        _report=true
+    elif [ "$IBCP_SESSION_LOG_INTERVAL" -gt 0 ] && [ -n "$G_LOGGED_DEADLINE_AT" ] && \
+        [ $(( _now - G_LOGGED_DEADLINE_AT )) -ge "$IBCP_SESSION_LOG_INTERVAL" ]; then
+        _report=true
+    fi
+
+    if [ "$_report" != true ]; then
+        return 0
+    fi
+
     _info "• session ${G_SESSION_ID:-unknown} expires in ${G_SSO_SECONDS_LEFT}s\n"
+    G_LOGGED_SESSION_ID="$G_SESSION_ID"
+    G_LOGGED_DEADLINE_AT="$_now"
+    if [ "$_low" = true ]; then
+        G_LOGGED_LOW=true
+    fi
     return 0
 }
 
@@ -424,7 +482,13 @@ function _ibcp_refresh_session {
         G_REFRESH_INEFFECTIVE=true
         _err "• reauthenticate was accepted but the lifetime did not grow: ${_asked}s before, ${G_SSO_SECONDS_LEFT}s after,\n"
         _err "  so ahead-of-expiry refreshing stops for this gateway and a real drop is left to the ladder.\n"
+        return 0
     fi
+
+    # The one moment the countdown is worth naming outside its own edges: this call
+    # is why it grew, the two numbers are the measurement, and the cycle's reporting
+    # stays quiet from here until the new window runs down.
+    _succeeded "• the lifetime went from ${_asked}s to ${G_SSO_SECONDS_LEFT}s\n"
     return 0
 }
 

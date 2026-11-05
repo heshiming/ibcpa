@@ -465,6 +465,7 @@ into the URL and empty the body.
 | `G_SESSION_COOKIE` | nothing yet | see below |
 | `G_SSO_EXPIRES_AT` | `_ibcp_session_deadline`, `_run_ibcp` | when the SSO token runs out, as a deadline on this clock; empty means the gateway does not say |
 | `G_SESSION_ID` | `_ibcp_session_deadline`, `_run_ibcp` | the session that countdown belongs to, for the log line |
+| `G_LOGGED_SESSION_ID`, `G_LOGGED_DEADLINE_AT`, `G_LOGGED_LOW` | `_ibcp_report_deadline`, `_ibcp_mark_not_ready` | what the countdown line already said, so a repeat is recognisable as one and the line stays an edge; see [What the log gets](#what-the-log-gets) |
 | `G_PROXY_STATE`, `G_PROXY_FAILURES` | `_ibcp_check_proxy` | whether the published port is forwarding (`unknown`/`off`/`ok`/`restarting`/`unavailable`), and how many restarts it took to get there; both survive a gateway restart, because the forward is not the gateway's |
 
 ## The recovery ladder
@@ -559,8 +560,8 @@ not get repeated every poll.
   the one it was asked for, which no clock drift explains away.
 - **A measured no-op is retired, not retried.** `_ibcp_refresh_session` sets
   `G_REFRESH_INEFFECTIVE`, says so once, and `_ibcp_refresh_due` is false for the
-  rest of that gateway, so the steady-state log of a working session is the
-  countdown and nothing else. The verdict is thrown away when `_run_ibcp` starts a
+  rest of that gateway, so a working session's steady-state log is a countdown at its
+  edges and nothing else. The verdict is thrown away when `_run_ibcp` starts a
   replacement, which is a new session to measure. `refresh` in the state file
   carries the verdict where an operator can read it, and the ladder's revival is
   untouched: same call, different session, one that has actually dropped.
@@ -672,6 +673,26 @@ cycle's job is the session, not the report.
 - **Nothing secret.** State words, codes, a pid and IB's own session id: no
   cookie, no body, no username, nothing derived from `$IB_PASSWORD`, because
   `docker inspect` output ends up in tickets.
+
+### What the log gets
+
+The log carries edges, not readings, because a ready session has one fact and an
+interval per minute to repeat it in. `_ibcp_mark_ready` reports readiness once per
+recovery, `_ibcp_check_proxy` reports the published port when what it is doing
+changes, and `_ibcp_report_deadline` reports the countdown when it names a session
+the log has not seen, when the window falls inside `IBCP_SESSION_REFRESH_AHEAD`, and
+once per `IBCP_SESSION_LOG_INTERVAL` besides. A refresh reports its own measurement,
+since that is the one moment the number answers a question that was asked. What the
+session thinks it is right now, as opposed to what changed, is `sso_expires_at` and
+`session` in the state file: a file is read, a log is scrolled.
+
+- **The countdown used to be one line per poll.** Over a live paper account that was
+  sixty lines an hour of one window read a minute poorer, and it buried the four
+  lines in a day that meant something. The `G_LOGGED_*` globals are what make a
+  reading recognisable as a repeat rather than as news.
+- **A session that came back is named again.** `_ibcp_mark_not_ready` clears
+  `G_LOGGED_SESSION_ID` the way it clears `G_READY_REPORTED`, so the countdown
+  rejoins the log after a drop even when IB kept the same session id.
 
 ## Signals, waits, and shutdown
 

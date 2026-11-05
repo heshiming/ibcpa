@@ -2,13 +2,14 @@
 # down to under a minute, the revival is accepted, and the next read is the same
 # countdown a few seconds poorer. The ask is therefore measured rather than
 # repeated, and one measurement is the last one this gateway makes.
-must: session s1 expires in
+must-once: session s1 expires in
 must-once: refreshing the session ahead of expiry
 must-once: reviving the session with reauthenticate
 must-once: the lifetime did not grow
 state: refresh=ineffective
 state: status=AUTHENTICATED
 must-not: gateway session is not usable
+must-not: the lifetime went from
 must-not: logging in as
 must-not: not-a-real-password
 must-not: IB_PASSWORD

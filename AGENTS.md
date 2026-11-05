@@ -180,6 +180,7 @@ check cannot see: a JVM that is alive and serving nothing.
 | `IBCP_LOGIN_MAX_ATTEMPTS` | `5`, refusals before automated login stops; `0` never | session | 09 |
 | `IBCP_2FA_RETRY_INTERVAL` | `3600`, after a password IB accepted but cannot use yet | session | 09 |
 | `IBCP_LOG_TIMESTAMPS` | `true`; `off` drops the time from every message | `_utils.sh` | |
+| `IBCP_SESSION_LOG_INTERVAL` | `3600`, how often a ready session's countdown is repeated; `0` never | session | |
 | `IBCP_HEALTH_FILE` | `/tmp/ibcpa.state` | session writes, `health.sh` reads | 10 |
 | `IBCP_HEALTH_MAX_AGE` | `180`, how stale that file may get | `health.sh` | 10 |
 
@@ -196,6 +197,11 @@ check cannot see: a JVM that is alive and serving nothing.
   lifetime did not grow.
 - `IBCP_HEALTH_MAX_AGE` is three `IBCP_SESSION_POLL_INTERVAL` cycles. Changing one
   without the other makes the healthcheck page over two lost polls.
+- The countdown reaches the log on its edges, not every poll: a session the log has
+  not named yet, a window inside `IBCP_SESSION_REFRESH_AHEAD`, and one line per
+  `IBCP_SESSION_LOG_INTERVAL` on top of those two. The live reading is
+  `sso_expires_at` in the state file, so the quiet loses nothing an operator can ask
+  about the session; `0` leaves only the two edges.
 - A cycle can wait as long as a login cooldown, which is only bearable because
   every wait in that path is `_sleep` and `docker stop` interrupts it. That is the
   one invariant the table cannot carry.
@@ -219,6 +225,12 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
   `\n` and need working terminfo data. Each one stamps the message with the time
   and only the first line of it, so a message that wants its continuation lines
   unstamped is one call with `\n` in it, not several calls.
+- What a repeating check prints is an edge, not a reading. `_ibcp_report_deadline`
+  prints the countdown for a session the log has not named, for a window that fell
+  inside the refresh margin, and once per `IBCP_SESSION_LOG_INTERVAL`; a refresh
+  prints the measurement it was asked for, and `_ibcp_mark_ready` prints ready once
+  per recovery. A per-poll `_info` in a sensor path is how a healthy day reaches
+  fourteen hundred lines and the handful that meant something become unreadable.
 - The ahead-of-expiry revival is measured against the lifetime it was asked to
   stretch, and a measured no-op is retired for that gateway. Do not retire
   anything else on that evidence: the ladder's revival is the same call on a

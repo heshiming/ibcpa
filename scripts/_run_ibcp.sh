@@ -413,7 +413,11 @@ MSG="---------------------------------------------------
         G_SSO_SECONDS_LEFT=''
         G_SESSION_ID=''
         # A replacement gateway is a new session to measure, so the verdict about
-        # whether a revival extends anything gets another chance to be wrong.
+        # whether a revival extends anything gets another chance to be wrong, and
+        # the countdown's memory goes with it so the new session is named once.
         G_REFRESH_INEFFECTIVE=''
+        G_LOGGED_SESSION_ID=''
+        G_LOGGED_DEADLINE_AT=''
+        G_LOGGED_LOW=''
     done
 }

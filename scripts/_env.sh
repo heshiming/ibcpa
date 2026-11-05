@@ -29,6 +29,13 @@ IBCP_SESSION_POLL_INTERVAL="${IBCP_SESSION_POLL_INTERVAL:-60}"
 # extended the session is not asked again either way; see _ibcp_refresh_session.
 # Set to 0 to leave the ladder to discover the drop, which is what it is for.
 IBCP_SESSION_REFRESH_AHEAD="${IBCP_SESSION_REFRESH_AHEAD:-120}"
+# How often a ready session's countdown is repeated in the log when nothing about it
+# changed. A countdown is a state, so the log carries its edges and one pulse: see
+# _ibcp_report_deadline. 0 drops the pulse and leaves the edges alone. The number is
+# deliberately nothing like IBCP_SESSION_POLL_INTERVAL: a live gateway re-anchors its
+# window about every ten minutes, so repeating the read every poll spent sixty lines
+# an hour saying the same thing, and the live value belongs in the state file.
+IBCP_SESSION_LOG_INTERVAL="${IBCP_SESSION_LOG_INTERVAL:-3600}"
 IBCP_LOGIN_RETRY_INTERVAL="${IBCP_LOGIN_RETRY_INTERVAL:-900}"
 # A refusal doubles the wait above, up to here, so the pacing grows without a
 # container ever going silent for good.

@@ -1,9 +1,12 @@
-# Nothing is wrong, so the loop says ready once and then nothing at all.
+# Nothing is wrong, so the loop says ready once and then nothing at all. The
+# countdown is the one line this case could over-print: the window neither changes
+# session nor runs into the refresh margin, so twenty-odd polls are still one line.
 must: session is authenticated, gateway is ready
-must: session s1 expires in
+must-once: session s1 expires in
 state: status=AUTHENTICATED
 state: login_stopped=false
 must-not: gateway session is not usable
+must-not: the lifetime went from
 must-not: logging in as
 must-not: reviving the session
 must-not: not-a-real-password

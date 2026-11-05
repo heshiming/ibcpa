@@ -3,7 +3,8 @@
 # scenario is the shape where the revival works: it answers and the next read of
 # the lifetime is much larger, so the ask stays armed and is not needed again
 # until the new countdown nears its own end.
-must: session s1 expires in
+must-once: session s1 expires in
+must-once: the lifetime went from
 must-once: refreshing the session ahead of expiry
 must-once: reviving the session with reauthenticate
 must: session is authenticated, gateway is ready
