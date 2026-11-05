@@ -58,7 +58,7 @@ names at call time, so `_session.sh` may call `_ibcp_request` even though
 | `scripts/_env.sh` | every default in the repo, and `$IBCP_SCRIPT_DIR` used to find the jar |
 | `scripts/_utils.sh` | `_info`/`_succeeded`/`_err`, `_sleep`, `_kill_process_tree` |
 | `scripts/_session.sh` | the status probe, its classification, the credential-free revival, the competing-session logout, and the recovery ladder |
-| `scripts/_run_socat.sh` | the published port, started under `start-stop-daemon` |
+| `scripts/_run_socat.sh` | the published port, started and restarted under `start-stop-daemon` |
 | `scripts/_install_ibcp.sh` | download, verify, unpack the gateway |
 | `scripts/_run_ibcp.sh` | conf rendering, process start/stop, login, maintenance loop, cleanup |
 | `java/…/IbcpLogin.java` | the SRP handshake and everything IB's login page does |
@@ -95,8 +95,18 @@ socat bridges the gap without changing what the gateway thinks its client is.
   off, which is the right choice when something else publishes the port.
 - No socat on the host is a warning, not an error: `$IBCP_URL` still works from
   inside the host.
+- The proxy is supervised from the ready branch of the cycle, the only moment the
+  gateway behind it is known good: `_ibcp_proxy_ok` asks the gateway's own status
+  endpoint *through* the proxy, and any HTTP answer at all (including a 401) is a
+  working forward. A missing answer is not.
+- `_restart_socat` removes the pidfile first, because `start-stop-daemon` will not
+  start over a pidfile that names a pid, and a frozen proxy's pid is exactly that.
+- After `IBCP_PROXY_LIMIT` failed restarts the cycle says the published port is
+  unavailable and stops trying. That is today's degraded behavior, one loud error
+  instead of a restart hammer every interval.
 - The pidfile read loops with `cat` because a pid read the other way can come
-  back empty (see Gotchas).
+  back empty (see Gotchas), and waits with `_sleep` because a restart happens
+  inside the maintenance loop, where a blocking sleep would hold `docker stop`.
 
 ## Install
 
@@ -269,6 +279,7 @@ gateway and a JVM being replaced still holds `listenPort`.
         │                                                              │
         ├── AUTHENTICATED → ready once, read the countdown ────────────┤
         │   ├─ under IBCP_SESSION_REFRESH_AHEAD left → revive, wait    │
+        │   ├─ is the published port still forwarding? restart it      │
         │   └─ otherwise wait IBCP_SESSION_POLL_INTERVAL ──────────────┤
         ├── NO_SESSION → report, _login_ibcp unless logins are blocked─┤
         │       wait whatever that login outcome asked for             │
@@ -311,6 +322,12 @@ gateway and a JVM being replaced still holds `listenPort`.
   with logins blocked, so the unresponsive counter keeps a predictable clock: three
   cycles at `IBCP_LOGIN_POLL_INTERVAL` is 15s of no answers, and the same three at
   `IBCP_SESSION_POLL_INTERVAL` is 3 minutes.
+- **The published port is checked on the ready branch only.** It is the one
+  moment the gateway behind the proxy is known good, which is the difference
+  between "socat stopped forwarding" and "nothing is answering yet". A broken
+  forward is never a reason to recycle a logged-in session: `_ibcp_check_proxy`
+  restarts the proxy, returns 0 whatever happens, and goes quiet after
+  `IBCP_PROXY_LIMIT` failures. See [Reachability](#reachability).
 - **`G_READY_REPORTED` makes "gateway is ready" an edge:** one line per recovery,
   none during a healthy hour.
 - **The counters count one gateway, not one container.** Both reset when a session
@@ -374,6 +391,7 @@ into the URL and empty the body.
 | `G_SESSION_COOKIE` | nothing yet | see below |
 | `G_SSO_EXPIRES_AT` | `_ibcp_session_deadline`, `_run_ibcp` | when the SSO token runs out, as a deadline on this clock; empty means the gateway does not say |
 | `G_SESSION_ID` | `_ibcp_session_deadline`, `_run_ibcp` | the session that countdown belongs to, for the log line |
+| `G_PROXY_STATE`, `G_PROXY_FAILURES` | `_ibcp_check_proxy` | whether the published port is forwarding (`unknown`/`off`/`ok`/`restarting`/`unavailable`), and how many restarts it took to get there; both survive a gateway restart, because the forward is not the gateway's |
 
 ## The recovery ladder
 
@@ -566,8 +584,9 @@ docker stop → SIGTERM to PID 1 (manager.sh)
   The pid is required: a bare `wait` also waits for the gateway, so with the
   gateway alive no `_sleep` would ever return and the maintenance cycle would
   stop after its first line without ever polling.
-- `_kill_ibcp` and the pidfile loop in `_run_socat.sh` use a plain `sleep`: they
-  are shutdown and startup paths, where holding a trap for ten seconds is fine.
+- `_kill_ibcp` uses a plain `sleep`: it is a shutdown path, where holding a trap
+  for ten seconds is fine. The pidfile wait in `_run_socat.sh` is `_sleep`, since
+  a proxy restart runs inside the loop.
 
 ## Driving the loop without IB
 

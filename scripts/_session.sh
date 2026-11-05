@@ -31,6 +31,11 @@ G_UNANSWERING=0
 # than a setup that is broken: the ladder then discovers drops as usual.
 G_SSO_EXPIRES_AT=''
 G_SESSION_ID=''
+# What the published port is doing, for anyone reading the state file. The cycle
+# only looks at it on a cycle where the gateway is known good, which is what makes
+# "gateway yes, proxy no" a fact rather than a guess.
+G_PROXY_STATE='unknown'
+G_PROXY_FAILURES=0
 
 
 function _ibcp_json_true {
@@ -415,5 +420,65 @@ function _ibcp_note_unanswering {
         return 1
     fi
     _info "• gateway is not answering at $IBCP_URL yet ($G_UNANSWERING of $IBCP_UNRESPONSIVE_LIMIT) ...\n"
+    return 0
+}
+
+
+function _ibcp_public_url {
+    # The proxied address, which is what a client outside the container uses.
+    printf '%s\n' "http://localhost:$IBCP_PORT"
+}
+
+
+function _ibcp_proxy_ok {
+    # Any HTTP answer through the proxy proves the forward works, including the
+    # 401 the gateway gives while nothing is logged in. An empty reply or a
+    # refused connection is socat not forwarding, and never a session problem, so
+    # this asks nothing of the session: no jar, no redirects, no body kept, and
+    # the same endpoint the probe already uses rather than a new one to trust.
+    local _code=''
+    _code=$(curl -s --max-time "$IBCP_CURL_TIMEOUT" -o /dev/null \
+        -w '%{http_code}' "$(_ibcp_public_url)/v1/api/iserver/auth/status")
+    [ -n "$_code" ] && [ "$_code" != 000 ]
+}
+
+
+function _ibcp_check_proxy {
+    # Only ever called from the AUTHENTICATED branch, the one moment the gateway
+    # behind the proxy is known good. A dead forward is a forwarding problem: the
+    # session is fine and stays fine, so this never returns non-zero and the cycle
+    # never recycles a logged-in gateway over it.
+    if [ "$IBCP_PORT" = off ] || [ "$IBCP_PORT" = "$IBCP_LISTEN_PORT" ]; then
+        G_PROXY_STATE=off
+        return 0
+    fi
+
+    if _ibcp_proxy_ok; then
+        if [ "$G_PROXY_STATE" != ok ]; then
+            _succeeded "• the published port is forwarding again at $(_ibcp_public_url)\n"
+        fi
+        G_PROXY_STATE=ok
+        G_PROXY_FAILURES=0
+        return 0
+    fi
+
+    # One attempt per cycle, bounded: a port something else is holding produces a
+    # few error lines and then silence, not a restart storm.
+    if [ "$IBCP_PROXY_LIMIT" -gt 0 ] && \
+        [ "$G_PROXY_FAILURES" -ge "$IBCP_PROXY_LIMIT" ]; then
+        return 0
+    fi
+
+    _err "• $IBCP_URL answers but $(_ibcp_public_url) does not, restarting the proxy ...\n"
+    _restart_socat
+    G_PROXY_FAILURES=$((G_PROXY_FAILURES + 1))
+    if [ "$IBCP_PROXY_LIMIT" -gt 0 ] && \
+        [ "$G_PROXY_FAILURES" -ge "$IBCP_PROXY_LIMIT" ]; then
+        G_PROXY_STATE=unavailable
+        _err "• the published port is unavailable after $G_PROXY_FAILURES restarts,\n"
+        _err "  so $IBCP_URL is reachable only from inside the host.\n"
+    else
+        G_PROXY_STATE=restarting
+    fi
     return 0
 }

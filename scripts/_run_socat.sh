@@ -18,18 +18,31 @@ function _run_socat {
         --make-pidfile --background --exec /usr/bin/socat -- $_args
 
     # $(<file 2>/dev/null) yields nothing in bash, so the pid is read with cat.
+    # The wait is _sleep, not a foreground sleep: a restart runs inside the
+    # maintenance cycle, where a blocking sleep would hold a docker stop.
     local _pid=''
     local _trial=0
-    while [ "$_trial" -lt 20 ]; do
+    while [ "$_trial" -lt 3 ]; do
         _pid=$(cat "$SOCAT_PIDFILE" 2>/dev/null)
         if [ -n "$_pid" ]; then
             _info "  pid: $_pid\n"
             return 0
         fi
-        sleep 0.1
+        _sleep 1
         _trial=$((_trial + 1))
     done
 
     _err "• the proxy did not start, so $IBCP_URL is only reachable from inside the host.\n"
     return 1
+}
+
+
+function _restart_socat {
+    # start-stop-daemon will not start over a pidfile that still names a pid,
+    # whether that pid is the frozen proxy or long gone, so the pidfile goes
+    # first. /var/run is root-owned, hence sudo, like everywhere else here.
+    if [ -f "$SOCAT_PIDFILE" ]; then
+        sudo rm -f "$SOCAT_PIDFILE"
+    fi
+    _run_socat
 }

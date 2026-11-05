@@ -12,6 +12,11 @@ IBCP_URL="${IBCP_URL:-http://localhost:$IBCP_LISTEN_PORT}"
 # Set to off (or to the listen port) to run without the proxy.
 IBCP_PORT="${IBCP_PORT:-5000}"
 SOCAT_PIDFILE=/var/run/socat.pid
+# Proxy restarts the cycle is allowed to attempt before it reports the published
+# port unavailable and stops trying, so a port taken by something else produces a
+# few error lines rather than a start-stop-daemon hammer every interval. 0 keeps
+# trying forever.
+IBCP_PROXY_LIMIT="${IBCP_PROXY_LIMIT:-3}"
 IBCP_COOKIE_JAR="${IBCP_COOKIE_JAR:-/tmp/ibcpa.cookies.txt}"
 IBCP_LOGIN_POLL_INTERVAL="${IBCP_LOGIN_POLL_INTERVAL:-5}"
 IBCP_SESSION_POLL_INTERVAL="${IBCP_SESSION_POLL_INTERVAL:-60}"

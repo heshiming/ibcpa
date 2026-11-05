@@ -186,7 +186,11 @@ function _maintenance_cycle {
                 if _ibcp_refresh_due; then
                     _info "• refreshing the session ahead of expiry ...\n"
                     _ibcp_reauthenticate
-                fi ;;
+                fi
+                # Ready is also the only moment "the gateway answers and the
+                # published port does not" means the proxy rather than the
+                # session, so the forward is looked at here and nowhere else.
+                _ibcp_check_proxy ;;
             NO_SESSION)
                 # IB's 401: nothing to revive, so straight to the handshake, when
                 # the handshake is allowed to run at all.

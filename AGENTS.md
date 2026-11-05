@@ -107,6 +107,7 @@ docker run -d -p 15000:5000 -e TERM=xterm -e IB_TIMEZONE="America/New York" \
 | `IBCP_CONF_PATH` | `/tmp/ibcpa.conf.yaml` |
 | `IBCP_LISTEN_PORT` | `5001`, the gateway, localhost only |
 | `IBCP_PORT` | `5000`, the published port; `off` disables the proxy |
+| `IBCP_PROXY_LIMIT` | `3`, proxy restarts tried before the published port is given up on; `0` never gives up |
 | `IBCP_URL` | `http://localhost:$IBCP_LISTEN_PORT` |
 | `IBCP_COOKIE_JAR` | `/tmp/ibcpa.cookies.txt` |
 | `IBCP_LOGIN_POLL_INTERVAL` | `5` |
@@ -158,3 +159,9 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
 - `auth/status` is the probe; `tickle` only contributes the countdown. Its two
   fields are top level and read with `sed`, which is exactly what
   `iserver.authStatus` is not, so do not move the probe there.
+- The published port belongs to socat, not to the gateway, and a dead forward is
+  invisible to every session check there is. `_ibcp_check_proxy` runs only on the
+  ready branch, where a gateway that answers and a port that does not can only be
+  the forward; it restarts the proxy, returns 0 whatever happens, and goes quiet
+  after `IBCP_PROXY_LIMIT` failures. Recycling a logged-in gateway to fix a
+  forwarding rule would drop a good session to fix a pipe.
