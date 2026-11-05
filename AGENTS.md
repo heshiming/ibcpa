@@ -25,7 +25,7 @@ scripts/
   manager.sh            entrypoint: timezone, proxy, install, hand off
   _env.sh               every default in the repo, in one place
   _utils.sh             printing, interruptible _sleep, process tree kill
-  _session.sh           is the session usable, plus the credential-free revival
+  _session.sh           probe the session, the revival, the recovery ladder
   _run_socat.sh         published port -> localhost-only gateway
   _install_ibcp.sh      download, verify, unpack the gateway
   _run_ibcp.sh          config, start/stop, login, maintenance loop, cleanup
@@ -103,6 +103,7 @@ docker run -d -p 15000:5000 -e TERM=xterm -e IB_TIMEZONE="America/New York" \
 | `IBCP_CURL_TIMEOUT` | `30` |
 | `IBCP_STATUS_RETRIES` | `2` |
 | `IBCP_REAUTH_WAIT` | `15` |
+| `IBCP_RECOVERY_LIMIT` | `3` |
 | `IBCP_LOGIN_JAR` | `../java/ibcp-login.jar` next to `scripts/` |
 | `IBCP_JAVA_BIN` / `IBCP_JAVA_OPTS` | `java` / `-Xmx64m` |
 
@@ -124,5 +125,8 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
 - `_info`/`_succeeded`/`_err` are `printf '%b'`, so call sites pass their own
   `\n` and need working terminfo data.
 - Keep `$IBCP_ARGS` unquoted: `"$IBCP_EXEC" $IBCP_ARGS`.
-- `_maintenance_cycle` restarts the gateway on a dead pid only, so anything new
-  that watches the session belongs in `_session.sh`, not in a pid check.
+- `_maintenance_cycle` recycles the gateway only by returning 1, from either the
+  dead-pid check or an exhausted recovery ladder, so anything new that watches the
+  session belongs in `_session.sh`, not in a pid check.
+- Revival, then login, then a restart, in that order. A restart destroys the
+  upstream session `reauthenticate` needs, and `G_LOGIN_FAILED` gates logins only.

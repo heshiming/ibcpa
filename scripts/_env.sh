@@ -24,6 +24,10 @@ IBCP_STATUS_RETRIES="${IBCP_STATUS_RETRIES:-2}"
 # A revival is accepted before IB has actually put the session back, so the
 # probe that decides whether it worked has to wait first.
 IBCP_REAUTH_WAIT="${IBCP_REAUTH_WAIT:-15}"
+# Failed recovery cycles one gateway gets before it is recycled. A cycle costs one
+# revival, so this bounds how long a session stays broken, not how many passwords
+# get spent.
+IBCP_RECOVERY_LIMIT="${IBCP_RECOVERY_LIMIT:-3}"
 # IB logs a gateway in with an SRP handshake, which is big integer and RSA
 # arithmetic rather than bash, so it lives in java/ibcp-login.jar (java/build.sh
 # builds it) and runs on the same JRE the gateway already needs.

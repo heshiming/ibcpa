@@ -14,7 +14,7 @@ numbers move.
 - [Login](#login)
 - [Maintenance and supervision](#maintenance-and-supervision)
 - [Session state](#session-state)
-- [Recovery endpoints that exist but are not wired yet](#recovery-endpoints-that-exist-but-are-not-wired-yet)
+- [The recovery ladder](#the-recovery-ladder)
 - [Signals, waits, and shutdown](#signals-waits-and-shutdown)
 - [Gotchas, with the reason for each](#gotchas-with-the-reason-for-each)
 
@@ -33,7 +33,8 @@ manager.sh
         ├── trap EXIT         → _cleanup_ibcp
         └── while true: bin/run.sh $IBCP_ARGS &  IBG_PID=$!
                           └── _maintenance_cycle ……… runs until it returns 1
-                                                    (the pid is gone)
+                                                    (pid gone, or ladder out of
+                                                    rungs), then state resets
 ```
 
 Two things are deliberately not fatal at startup: no proxy, and no usable
@@ -52,7 +53,7 @@ names at call time, so `_session.sh` may call `_ibcp_request` even though
 | `scripts/manager.sh` | timezone, sourcing, start socat, install retries, hand off to `_run_ibcp` |
 | `scripts/_env.sh` | every default in the repo, and `$IBCP_SCRIPT_DIR` used to find the jar |
 | `scripts/_utils.sh` | `_info`/`_succeeded`/`_err`, `_sleep`, `_kill_process_tree` |
-| `scripts/_session.sh` | the status probe, its classification, and the credential-free revival |
+| `scripts/_session.sh` | the status probe, its classification, the credential-free revival, and the recovery ladder |
 | `scripts/_run_socat.sh` | the published port, started under `start-stop-daemon` |
 | `scripts/_install_ibcp.sh` | download, verify, unpack the gateway |
 | `scripts/_run_ibcp.sh` | conf rendering, process start/stop, login, maintenance loop, cleanup |
@@ -245,47 +246,60 @@ The load-bearing details:
 
 ## Maintenance and supervision
 
-`_maintenance_cycle` is the whole supervisor. It never returns except when the
-gateway process is gone, and `_run_ibcp`'s loop starts a new one.
+`_maintenance_cycle` is the whole supervisor. It returns 1 in two cases and
+`_run_ibcp` starts another gateway each time: the pid is gone, or the ladder below
+is out of rungs. `_kill_ibcp` precedes the second, since `_run_ibcp` only ever
+*starts* a gateway and a JVM being replaced still holds `listenPort`.
 
 ```
-        ┌────────────────────── one cycle ──────────────────────────┐
-        │                                                           │
- pid gone? ─ yes → return 1 → _run_ibcp restarts bin/run.sh         │
-        │ no                                                        │
-        ▼                                                           │
- G_LOGIN_FAILED? ─ yes → no probe at all, wait ─────────────────────┤
-        │                 IBCP_LOGIN_RETRY_INTERVAL                 │
-        ▼ no                                                        │
- _ibcp_probe  GET /v1/api/iserver/auth/status                       │
-        │                                                           │
-        ├── 4 NO_SESSION → _login_ibcp                              │
-        │        ├─ 0 ─→ wait IBCP_LOGIN_POLL_INTERVAL ─────────────┤
-        │        ├─ 1/2 → G_LOGIN_FAILED, wait 900s ────────────────┤
-        │        └─ 3 ─→ wait IBCP_SESSION_POLL_INTERVAL ───────────┤
-        ├── 0 AUTHENTICATED → log "ready" once, wait ───────────────┤
-        │                  IBCP_SESSION_POLL_INTERVAL               │
-        └── any other code → log state + http + curl rc,            │
-                             wait the login path's last wait ───────┘
-                             (default IBCP_LOGIN_POLL_INTERVAL)
+        ┌───────────────────────── one cycle ──────────────────────────┐
+        │                                                              │
+ pid gone? ─ yes → return 1 → _run_ibcp starts another gateway         │
+        │ no                                                           │
+        ▼                                                              │
+ _ibcp_probe  GET /v1/api/iserver/auth/status                          │
+        │  _wait = _ibcp_wait_interval  (the only reader of            │
+        │                                G_LOGIN_FAILED, G_LOGIN_WAIT) │
+        │                                                              │
+        ├── AUTHENTICATED → ready once ────────────────────────────────┤
+        │       wait IBCP_SESSION_POLL_INTERVAL                        │
+        ├── NO_SESSION → report, _login_ibcp unless logins are blocked─┤
+        │       wait whatever that login outcome asked for             │
+        ├── COMPETING → report, wait ──────────────────────────────────┤
+        │       (plan/06 adds the logout that clears it)               │
+        ├── NOT_ANSWERING → report, ───────────────────────────────────┤
+        │       wait IBCP_LOGIN_POLL_INTERVAL  (plan/04 counts it)     │
+        └── any other state → report, then _ibcp_recover:              │
+                │  revival accepted? probe again                       │
+                ├─ session back → ready, wait ─────────────────────────┤
+                │    IBCP_SESSION_POLL_INTERVAL                        │
+                ├─ IBCP_RECOVERY_LIMIT reached → _kill_ibcp, return 1  │
+                └─ _login_ibcp unless logins are blocked ──────────────┘
+                        wait whatever that login outcome asked for
 ```
 
-- **Why the loop is not just a pid check.** A gateway process can be alive and
-  useless: logged out, logged in but `connected:false`, or blocked by a
-  competing session. `_maintenance_cycle` returns 1 on the pid only; a wedged
-  but living JVM is still not detected (see `plan/04`).
-- **Skipping the probe while `G_LOGIN_FAILED` is set is the point.** That flag
-  means a refusal or a second factor, so probing would only produce log noise,
-  and logging in again would spend another attempt against IB's lockout
-  counter. `G_LOGIN_FAILED` also survives a gateway restart on purpose: the
-  cooldown belongs to the account, not to the process.
-- **Logins wait 5s, a healthy session waits 60s, a refusal waits 900s.** The
-  three intervals are the loop's cost model: cheap while probing, patient once
-  ready, and never fast enough to trip a lockout.
-- **The body of a probe is never logged.** It carries `userInfo` and the session
-  id; only the state name, HTTP code, and curl exit code are printed.
-- `G_LOGIN_OK` exists so "gateway is ready" is logged on the transition, not
-  once a minute forever.
+"Report" is `_ibcp_mark_unusable`: state, HTTP code, curl exit code, never the body.
+
+- **Why the loop is not just a pid check.** A gateway can be alive and useless:
+  logged out, `connected:false`, or blocked by a competing session. A wedged but
+  living JVM is still not detected (see `plan/04`).
+- **The probe runs even while `G_LOGIN_FAILED` is set.** Skipping it used to block
+  the credential-free revival too, and meant a browser login by an operator was
+  never noticed.
+- **The ladder is ordered by cost.** The revival spends no credential and goes
+  first; the handshake waits for it to fail; the restart is last because it destroys
+  the upstream session the revival needs.
+- **One wait per cycle, read in one place.** Each branch sets `_wait` and the loop
+  sleeps it. `_ibcp_wait_interval` alone reads `G_LOGIN_FAILED` and `G_LOGIN_WAIT`:
+  logins `IBCP_LOGIN_POLL_INTERVAL`, a healthy session `IBCP_SESSION_POLL_INTERVAL`,
+  a refusal `IBCP_LOGIN_RETRY_INTERVAL`. `NOT_ANSWERING` takes the short one even
+  with logins blocked, so `plan/04`'s counter keeps a predictable clock.
+- **`G_READY_REPORTED` makes "gateway is ready" an edge:** one line per recovery,
+  none during a healthy hour.
+- **The counters count one gateway, not one container.** `G_UNANSWERING` is kept
+  apart from `G_RECOVERY_ATTEMPTS` so a wedged JVM reads differently from an IB
+  refusal.
+- **The body of a probe is never logged.** It carries `userInfo` and the session id.
 
 ### The probe
 
@@ -332,44 +346,61 @@ into the URL and empty the body.
 |---|---|---|
 | `IBG_PID` | `_run_ibcp` | the gateway's pid; the only thing supervision checks for liveness |
 | `G_RESPONSE` | `_run_ibcp` (a `mktemp` file) | where every curl writes its body, so bodies stay out of the log and out of argv |
-| `G_LOGIN_OK` | `_maintenance_cycle` | the last probe said ready, so "ready" is logged once |
+| `G_READY_REPORTED` | `_ibcp_mark_ready`, `_ibcp_mark_not_ready` | "ready" was logged for this session, so the line is an edge and not a status |
+| `G_RECOVERY_ATTEMPTS` | `_ibcp_recover`, `_ibcp_mark_ready` | failed rungs spent on this gateway, bounded by `IBCP_RECOVERY_LIMIT` |
+| `G_UNANSWERING` | `_ibcp_mark_ready` (nothing counts it yet) | consecutive cycles with no answer; `plan/04` adds the counting and the limit |
 | `G_LOGIN_FAILED` | `_check_login_args`, `_login_ibcp` | account-level stop: probe and login are both skipped |
 | `G_LOGIN_WAIT` | `_login_ibcp` | how long the last login outcome asked the loop to wait |
 | `G_HTTP_CODE`, `G_PROBE_RC`, `G_PROBE_CODE`, `G_PROBE_STATE` | `_ibcp_probe` | the last probe, human-readable and machine-readable twins |
 | `G_SESSION_COOKIE` | nothing yet | see below |
 
-## Recovery endpoints that exist but are not wired yet
+## The recovery ladder
 
-Two functions in `_session.sh` have no caller. They are the rungs a recovery
-ladder needs, and they are the cheap ones: neither spends a password, so
-neither can lock an account.
+`_ibcp_recover` in `_session.sh` connects the sensor to the actuators: one rung per
+cycle, cheapest first. It never sleeps and never touches a process, so the loop owns
+waiting and `_run_ibcp` owns the gateway. It answers "the session came back", "keep
+the usual wait", or "the rungs are gone, recycle the gateway".
+
+| Rung | Cost | Function | What it risks |
+|---|---|---|---|
+| revival | one body-less POST | `_ibcp_reauthenticate` | nothing: no credential, no lockout |
+| handshake | a password | `_login_ibcp` | the account, if repeated |
+| restart | the upstream session | `_kill_ibcp` then `return 1` | the revival, for this drop-off |
+
+`G_LOGIN_FAILED` gates the handshake and nothing else, so a container sitting on a
+bad password still recovers the sessions it holds. The restart comes only after the
+revival failed `IBCP_RECOVERY_LIMIT` times, and that counter counts one gateway, so
+a restart cannot farm attempts against a session that is already gone.
+
+`NO_SESSION` is not a rung: IB's 401 says there is nothing to revive, so it goes
+straight to the handshake. `COMPETING` is not one either, since no rung here clears
+another client's hold (`plan/06`).
+
+The two portal calls behind the rungs, one still uncalled:
 
 | Function | Call | What it answers |
 |---|---|---|
-| `_ibcp_revalidate` | `GET /v1/portal/sso/validate` | read-only, answers even after a logout; `RESULT` is a status *string* (`success`), so `_ibcp_json_positive` matches by value, not truthiness |
-| `_ibcp_reauthenticate` | `POST /v1/portal/iserver/reauthenticate?force=true` | revives a dropped session, because IB keeps the upstream session alive after the gateway logged the client out |
+| `_ibcp_revalidate` | `GET /v1/portal/sso/validate` | read-only, answers even after a logout; `RESULT` is a status *string* (`success`), so `_ibcp_json_positive` matches by value. A candidate for `plan/05` |
+| `_ibcp_reauthenticate` | `POST /v1/portal/iserver/reauthenticate?force=true` | rung one: IB keeps the upstream session alive after the gateway logged the client out |
 
-Rules for whoever wires them:
+Rules for anyone adding a rung:
 
-- Both go through `_ibcp_portal_request`, which never follows redirects and
-  never sends the cookie jar. Nothing under `/v1/portal/*` is ever followed:
-  the answer is a redirect into the portal, and that chain ends in a logout for
-  a client that is not a browser. A 2xx or 3xx is the whole signal that the
-  gateway took the call.
-- `reauthenticate` is accepted *before* IB considers the session restored, so
-  success is only ever what the next `_ibcp_probe` says after
-  `$IBCP_REAUTH_WAIT`. It also has to be tried *before* recycling the JVM,
-  because a restart is what destroys the session it depends on.
-- A 401 from `reauthenticate` is the expected answer when there is no session
-  left to revive, which is why it is logged as information and returns 1 rather
-  than being reported as a failure.
-- `_ibcp_portal_request` sends no cookies today, on the assumption that the
-  gateway authorises `/v1/portal/*` from the session it holds itself.
-  `G_SESSION_COOKIE` is the hook for that assumption: empty until a live gateway
-  answers those calls with 401, and if it ever has to carry the digest from
-  step 4 of the handshake, it stays in the supervising shell's memory and never
-  in a file, because it is a bearer credential for the gateway and is exactly as
-  long-lived as the session it protects.
+- Both go through `_ibcp_portal_request`, which never follows redirects and never
+  uses the cookie jar: the answer is a redirect into the portal, and that chain ends
+  in a logout for a client that is not a browser. A 2xx or 3xx is the whole signal.
+- `reauthenticate` is accepted *before* IB restores the session, so success is only
+  ever what `_ibcp_probe` says after `$IBCP_REAUTH_WAIT`. It has to be tried before
+  recycling the JVM, which is what destroys the session it depends on.
+- A 401 from `reauthenticate` is the expected answer when nothing is left to revive,
+  so it is logged as information rather than as a failure.
+- A rung that spends a credential goes behind `G_LOGIN_FAILED`; one that spends
+  nothing must not, or the container goes passive over something that cannot lock an
+  account.
+- `_ibcp_portal_request` sends no cookies today, on the assumption that the gateway
+  authorises `/v1/portal/*` from the session it holds itself. `G_SESSION_COOKIE` is
+  the hook for that assumption: empty until a live gateway answers 401, and if it
+  ever carries the digest from step 4 of the handshake it stays in the shell's memory
+  and never in a file, because it is a bearer credential. A restart clears it.
 
 ## Signals, waits, and shutdown
 

@@ -1,5 +1,4 @@
 G_RESPONSE=''
-G_LOGIN_OK=''
 G_LOGIN_FAILED=''
 
 
@@ -156,40 +155,61 @@ function _shutdown_ibcp {
 function _maintenance_cycle {
     _info "• entered maintenance cycle\n"
     _sleep 2
+
+    # One probe, one branch, one wait per cycle: each branch sets _wait and the loop
+    # sleeps it at the bottom, where a docker stop can interrupt it.
+    local _wait="$IBCP_LOGIN_POLL_INTERVAL"
+    local _rc=0
     while true; do
         if ! _ibcp_is_running "$IBG_PID"; then
             _info "• IB Client Portal is no longer running, will restart ...\n"
             return 1
         fi
 
-        if [ "$G_LOGIN_FAILED" != true ]; then
-            _ibcp_probe
-            case "$G_PROBE_CODE" in
-                4)
-                    if [ "$G_LOGIN_OK" = true ]; then
-                        _info "• the session expired, logging in again ...\n"
-                    fi
-                    G_LOGIN_OK=''
-                    _login_ibcp ;;
-                0)
-                    if [ "$G_LOGIN_OK" != true ]; then
-                        _succeeded "• session is authenticated, gateway is ready at $IBCP_URL\n"
-                        G_LOGIN_OK=true
-                    fi ;;
-                *)
-                    # Not ready, and nothing to log in over yet. The body is
-                    # never logged: it carries userInfo and the session id.
-                    _info "• gateway session is not usable ($G_PROBE_STATE, http ${G_HTTP_CODE:-000}, curl rc ${G_PROBE_RC:-?}) at $IBCP_URL ...\n" ;;
-            esac
-        fi
+        # The probe runs whatever G_LOGIN_FAILED says: a refused password stops
+        # this container spending more passwords, it does not stop it looking.
+        _ibcp_probe
+        _wait="$(_ibcp_wait_interval)"
 
-        if [ "$G_LOGIN_OK" = true ]; then
-            _sleep "$IBCP_SESSION_POLL_INTERVAL"
-        elif [ "$G_LOGIN_FAILED" = true ]; then
-            _sleep "$IBCP_LOGIN_RETRY_INTERVAL"
-        else
-            _sleep "${G_LOGIN_WAIT:-$IBCP_LOGIN_POLL_INTERVAL}"
-        fi
+        case "$G_PROBE_STATE" in
+            AUTHENTICATED)
+                _ibcp_mark_ready
+                _wait="$IBCP_SESSION_POLL_INTERVAL" ;;
+            NO_SESSION)
+                # IB's 401: nothing to revive, so straight to the handshake, when
+                # the handshake is allowed to run at all.
+                _ibcp_mark_unusable
+                if [ "$G_LOGIN_FAILED" != true ]; then
+                    _login_ibcp
+                fi ;;
+            COMPETING)
+                # Another client holds the login, and no rung here clears it.
+                # plan/06 adds the logout that does.
+                _ibcp_mark_unusable ;;
+            NOT_ANSWERING)
+                # plan/04 owns the counter here and the restart it triggers. The
+                # short interval applies even to a blocked login, so that counter
+                # keeps a predictable clock.
+                _ibcp_mark_unusable
+                _wait="$IBCP_LOGIN_POLL_INTERVAL" ;;
+            *)
+                # NOT_AUTHENTICATED, NOT_CONNECTED, EDGE_ERROR and anything newer:
+                # a session worth pulling back, so the ladder runs.
+                _ibcp_mark_unusable
+                _rc=0
+                _ibcp_recover || _rc=$?
+                if [ "$_rc" = 2 ]; then
+                    # Not optional: _run_ibcp only starts gateways, so a living JVM
+                    # would keep the listen port and the restart would spin.
+                    _kill_ibcp
+                    return 1
+                fi
+                if [ "$_rc" = 0 ]; then
+                    _wait="$IBCP_SESSION_POLL_INTERVAL"
+                fi ;;
+        esac
+
+        _sleep "$_wait"
     done
 }
 
@@ -314,5 +334,13 @@ MSG="---------------------------------------------------
         _info "  pid: $IBG_PID\n"
 
         _maintenance_cycle
+
+        # The gateway is being replaced, so everything that described its session
+        # goes with it. G_LOGIN_FAILED deliberately survives: the cooldown belongs
+        # to the account, not to the process.
+        G_READY_REPORTED=''
+        G_RECOVERY_ATTEMPTS=0
+        G_UNANSWERING=0
+        G_SESSION_COOKIE=''
     done
 }

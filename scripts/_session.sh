@@ -2,7 +2,9 @@
 # owns the process; everything here is about whether IB still serves traffic
 # for the session that process holds, which is a different question and one a
 # pid check cannot answer. The one recovery that costs no credentials lives here
-# for the same reason: it is decided by that status endpoint, not by the process.
+# for the same reason: it is decided by that status endpoint, not by the process,
+# and so does the ladder that orders the recoveries. A rung may call _login_ibcp
+# in _run_ibcp.sh, since names resolve at call time.
 
 G_PROBE_CODE=''
 G_PROBE_STATE=''
@@ -15,6 +17,13 @@ G_PROBE_RC=''
 # shell's memory and nowhere else, and it is already exactly as long-lived as the
 # session it protects: every handshake recomputes it and a restart ends both.
 G_SESSION_COOKIE=''
+# Makes "gateway is ready" one line per recovery instead of one per poll.
+G_READY_REPORTED=''
+# Failed rungs spent on this gateway, bounded by IBCP_RECOVERY_LIMIT.
+G_RECOVERY_ATTEMPTS=0
+# Cycles that got no answer at all. plan/04 counts and caps them; kept apart from
+# the rungs above so a wedged JVM reads differently from an IB refusal.
+G_UNANSWERING=0
 
 
 function _ibcp_json_true {
@@ -216,4 +225,75 @@ function _ibcp_reauthenticate {
     _sleep "$IBCP_REAUTH_WAIT"
     _ibcp_probe
     [ "$G_PROBE_STATE" = AUTHENTICATED ]
+}
+
+
+function _ibcp_mark_ready {
+    # Ready is an edge, not a status, so a recovery is one line and a healthy hour
+    # is none. A rung that worked ends the streak that was counting them.
+    if [ "$G_READY_REPORTED" != true ]; then
+        _succeeded "• session is authenticated, gateway is ready at $IBCP_URL\n"
+        G_READY_REPORTED=true
+    fi
+    G_RECOVERY_ATTEMPTS=0
+    G_UNANSWERING=0
+}
+
+
+function _ibcp_mark_not_ready {
+    # Every cycle that is not AUTHENTICATED clears the flag, so the next recovery
+    # announces itself again.
+    G_READY_REPORTED=''
+}
+
+
+function _ibcp_mark_unusable {
+    # What every not-ready branch reports. The probe body is never logged: it
+    # carries userInfo and the session id.
+    _ibcp_mark_not_ready
+    _info "• gateway session is not usable ($G_PROBE_STATE, http ${G_HTTP_CODE:-000}, curl rc ${G_PROBE_RC:-?}) at $IBCP_URL ...\n"
+}
+
+
+function _ibcp_wait_interval {
+    # The only place G_LOGIN_FAILED and G_LOGIN_WAIT are read, so no branch can
+    # forget them and poll a refused account every few seconds. A refusal belongs
+    # to the account, not to the process, so its cooldown is the retry interval.
+    if [ "$G_LOGIN_FAILED" = true ]; then
+        printf '%s\n' "$IBCP_LOGIN_RETRY_INTERVAL"
+        return 0
+    fi
+    printf '%s\n' "${G_LOGIN_WAIT:-$IBCP_LOGIN_POLL_INTERVAL}"
+}
+
+
+function _ibcp_recover {
+    # The ladder, cheapest rung first. Revival is never gated by G_LOGIN_FAILED: a
+    # refused password must not stop this container recovering a session it already
+    # holds, and a revival cannot lock anything. Recycling is always last, because a
+    # restart destroys the upstream session reauthenticate needs.
+    #
+    # Returns 0 when the session came back, 1 to keep the usual wait, 2 when the
+    # rungs are exhausted and the gateway has to go. Never sleeps, so no rung can
+    # hold up docker stop.
+    if _ibcp_reauthenticate; then
+        _ibcp_mark_ready
+        _succeeded "• the session was revived without logging in\n"
+        return 0
+    fi
+
+    G_RECOVERY_ATTEMPTS=$((G_RECOVERY_ATTEMPTS + 1))
+    if [ "$G_RECOVERY_ATTEMPTS" -ge "$IBCP_RECOVERY_LIMIT" ]; then
+        _err "• $G_RECOVERY_ATTEMPTS recovery attempts failed, will restart IB Client Portal ...\n"
+        return 2
+    fi
+
+    if [ "$G_LOGIN_FAILED" = true ]; then
+        _info "• logins are blocked, so only the revival was attempted ($G_RECOVERY_ATTEMPTS of $IBCP_RECOVERY_LIMIT) ...\n"
+        return 1
+    fi
+
+    _info "• reviving the session did not help, logging in ...\n"
+    _login_ibcp
+    return 1
 }
