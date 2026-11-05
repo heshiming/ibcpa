@@ -195,9 +195,32 @@ function _maintenance_cycle {
                     _login_ibcp
                 fi ;;
             COMPETING)
-                # Another client holds the login, and no rung here clears it.
-                # plan/06 adds the logout that does.
-                _ibcp_mark_unusable ;;
+                # Another client holds the login, and no rung clears that hold on
+                # its own. The logout does, and disconnects whoever held it, which is
+                # why the operator can turn it off.
+                _ibcp_mark_unusable
+                if [ "$IBCP_LOGOUT_ON_COMPETING" = true ]; then
+                    if _ibcp_clear_competing; then
+                        _ibcp_reauthenticate || _login_ibcp
+                    else
+                        # A second gateway on these credentials is an operator
+                        # problem, not a retry problem, so back off instead of
+                        # hammering. The wait is set for this cycle as well as
+                        # G_LOGIN_WAIT, because the interval was worked out before the
+                        # logout ran: leaving it would log the other client out again
+                        # a few seconds later.
+                        _err "• the competing session is still there after logging out.\n"
+                        _err "  if another gateway or terminal is logged in as $IB_USERNAME,\n"
+                        _err "  this will not resolve on its own.\n"
+                        G_LOGIN_WAIT="$IBCP_LOGIN_RETRY_INTERVAL"
+                        _wait="$G_LOGIN_WAIT"
+                    fi
+                else
+                    _err "• a competing session holds the login, and clearing it is disabled,\n"
+                    _err "  so only a browser login at $IBCP_URL can fix this.\n"
+                    G_LOGIN_WAIT="$IBCP_LOGIN_RETRY_INTERVAL"
+                    _wait="$G_LOGIN_WAIT"
+                fi ;;
             NOT_ANSWERING)
                 # The bound on a JVM that answers nothing. A kill is required here,
                 # unlike the dead-pid exit above: _run_ibcp only ever starts a

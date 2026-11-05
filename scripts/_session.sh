@@ -235,6 +235,40 @@ function _ibcp_reauthenticate {
 }
 
 
+function _ibcp_logout {
+    # Logout keeps the SSO session and drops the client, which is what makes a
+    # fresh handshake accepted at all while another client holds the login.
+    #
+    # It is an api path, but it goes through the portal wrapper on purpose: the
+    # wrapper is the one that never follows a redirect, and a logout is exactly the
+    # chain a client that is not a browser must not walk. Whether the call needs
+    # the session cookie is unmeasured; a gateway that refuses for the want of one
+    # answers here with its code, and the caller backs off rather than looping.
+    #
+    # The body is a single status flag, so the flag is parsed rather than the body
+    # compared, and it is never logged: /v1/api/* bodies carry account info.
+    local _code=''
+    _code=$(_ibcp_portal_request POST /v1/api/logout)
+    case "$_code" in
+        2*) ;;
+        *) _info "  logout answered HTTP $_code\n"; return 1 ;;
+    esac
+    _ibcp_json_true "$G_RESPONSE" status
+}
+
+
+function _ibcp_clear_competing {
+    # Whether the hold went away is the probe's answer, never the logout's: the
+    # call can be answered by a gateway that still holds the competing session, and
+    # refused by one that dropped it anyway.
+    _info "• a competing session holds the login, logging out first ...\n"
+    _ibcp_logout
+    _sleep "$IBCP_COMPETING_WAIT"
+    _ibcp_probe
+    [ "$G_PROBE_STATE" != COMPETING ]
+}
+
+
 function _ibcp_mark_ready {
     # Ready is an edge, not a status, so a recovery is one line and a healthy hour
     # is none. A rung that worked ends the streak that was counting them.

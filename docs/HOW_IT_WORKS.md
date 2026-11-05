@@ -15,6 +15,9 @@ numbers move.
 - [Maintenance and supervision](#maintenance-and-supervision)
 - [Session state](#session-state)
 - [The recovery ladder](#the-recovery-ladder)
+- [Refreshing before the session drops](#refreshing-before-the-session-drops)
+- [Clearing a competing session](#clearing-a-competing-session)
+- [Recycling a gateway that stopped answering](#recycling-a-gateway-that-stopped-answering)
 - [Signals, waits, and shutdown](#signals-waits-and-shutdown)
 - [Gotchas, with the reason for each](#gotchas-with-the-reason-for-each)
 
@@ -53,7 +56,7 @@ names at call time, so `_session.sh` may call `_ibcp_request` even though
 | `scripts/manager.sh` | timezone, sourcing, start socat, install retries, hand off to `_run_ibcp` |
 | `scripts/_env.sh` | every default in the repo, and `$IBCP_SCRIPT_DIR` used to find the jar |
 | `scripts/_utils.sh` | `_info`/`_succeeded`/`_err`, `_sleep`, `_kill_process_tree` |
-| `scripts/_session.sh` | the status probe, its classification, the credential-free revival, and the recovery ladder |
+| `scripts/_session.sh` | the status probe, its classification, the credential-free revival, the competing-session logout, and the recovery ladder |
 | `scripts/_run_socat.sh` | the published port, started under `start-stop-daemon` |
 | `scripts/_install_ibcp.sh` | download, verify, unpack the gateway |
 | `scripts/_run_ibcp.sh` | conf rendering, process start/stop, login, maintenance loop, cleanup |
@@ -267,8 +270,9 @@ gateway and a JVM being replaced still holds `listenPort`.
         │   └─ otherwise wait IBCP_SESSION_POLL_INTERVAL ──────────────┤
         ├── NO_SESSION → report, _login_ibcp unless logins are blocked─┤
         │       wait whatever that login outcome asked for             │
-        ├── COMPETING → report, wait ──────────────────────────────────┤
-        │       (plan/06 adds the logout that clears it)               │
+        ├── COMPETING → report, logout unless it is turned off ────────┤
+        │   ├─ hold gone → revival, else handshake ────────────────────┤
+        │   └─ still held → say so, wait IBCP_LOGIN_RETRY_INTERVAL ────┤
         ├── NOT_ANSWERING → report, count it ──────────────────────────┤
         │   ├─ IBCP_UNRESPONSIVE_LIMIT reached → _kill_ibcp, return 1  │
         │   └─ otherwise wait IBCP_LOGIN_POLL_INTERVAL ────────────────┤
@@ -363,7 +367,7 @@ into the URL and empty the body.
 | `G_RECOVERY_ATTEMPTS` | `_ibcp_recover`, `_ibcp_mark_ready` | failed rungs spent on this gateway, bounded by `IBCP_RECOVERY_LIMIT` |
 | `G_UNANSWERING` | `_ibcp_note_unanswering`, `_ibcp_mark_ready`, `_run_ibcp` | consecutive cycles with no answer at all, bounded by `IBCP_UNRESPONSIVE_LIMIT` |
 | `G_LOGIN_FAILED` | `_check_login_args`, `_login_ibcp` | account-level stop: probe and login are both skipped |
-| `G_LOGIN_WAIT` | `_login_ibcp` | how long the last login outcome asked the loop to wait |
+| `G_LOGIN_WAIT` | `_login_ibcp`, the `COMPETING` branch | how long the last login outcome or a failed clear asked the loop to wait |
 | `G_HTTP_CODE`, `G_PROBE_RC`, `G_PROBE_CODE`, `G_PROBE_STATE` | `_ibcp_probe` | the last probe, human-readable and machine-readable twins |
 | `G_SESSION_COOKIE` | nothing yet | see below |
 | `G_SSO_EXPIRES_AT` | `_ibcp_session_deadline`, `_run_ibcp` | when the SSO token runs out, as a deadline on this clock; empty means the gateway does not say |
@@ -388,8 +392,9 @@ revival failed `IBCP_RECOVERY_LIMIT` times, and that counter counts one gateway,
 a restart cannot farm attempts against a session that is already gone.
 
 `NO_SESSION` is not a rung: IB's 401 says there is nothing to revive, so it goes
-straight to the handshake. `COMPETING` is not one either, since no rung here clears
-another client's hold (`plan/06`).
+straight to the handshake. `COMPETING` is not one either: no rung clears another
+client's hold, so that state has an actuator of its own rather than a rung. See
+[Clearing a competing session](#clearing-a-competing-session).
 
 The two portal calls behind the rungs, one still uncalled:
 
@@ -403,6 +408,7 @@ Rules for anyone adding a rung:
 - Both go through `_ibcp_portal_request`, which never follows redirects and never
   uses the cookie jar: the answer is a redirect into the portal, and that chain ends
   in a logout for a client that is not a browser. A 2xx or 3xx is the whole signal.
+  `_ibcp_logout` is an api path and uses the same wrapper for the same reason.
 - `reauthenticate` is accepted *before* IB restores the session, so success is only
   ever what `_ibcp_probe` says after `$IBCP_REAUTH_WAIT`. It has to be tried before
   recycling the JVM, which is what destroys the session it depends on.
@@ -459,6 +465,45 @@ works, which is the same call rung one uses and costs the same nothing.
 - **Only the countdown and the session id are ever logged.** The body also carries
   account and server info. A session id is safe where a cookie value is not.
 
+## Clearing a competing session
+
+`COMPETING` is the one state where the gateway is healthy, IB answers, and the
+connection is still useless: another client holds the login, `authenticated` says
+true, and nothing this container sends gets through. Re-logging in does not help,
+because the handshake is answered by the account that is already held. So the branch
+has its own actuator, `_ibcp_clear_competing`, and it is the only place that ends
+another client's hold.
+
+| Step | Call | What it decides |
+|---|---|---|
+| logout | `POST /v1/api/logout` | nothing on its own: the body is `{"status":true}`, so `_ibcp_json_true` reads the flag rather than comparing the body |
+| wait, probe | `_sleep "$IBCP_COMPETING_WAIT"`, `_ibcp_probe` | everything: the branch succeeds on `G_PROBE_STATE` no longer `COMPETING` |
+| revival, else handshake | `_ibcp_reauthenticate \|\| _login_ibcp` | the usual ordering, cheapest first, on a session the logout left behind |
+
+- **The logout is the deliberate half.** It keeps the SSO session and drops the
+  client, which is what makes a fresh handshake accepted at all, and it disconnects
+  whoever else is logged in with these credentials: a second gateway, a second
+  terminal, or an operator's own session. Hence `IBCP_LOGOUT_ON_COMPETING=off`, and
+  hence the `_err` lines say what was done and to whom rather than reporting a retry.
+- **The back-off is the important half.** A hold that survives a logout means
+  something else is keeping the login, which is an operator problem and not a retry
+  problem. The branch sets `G_LOGIN_WAIT` to `IBCP_LOGIN_RETRY_INTERVAL` and stops,
+  instead of looping login after login over a state no login can change. That loop is
+  what costs the account.
+- **The back-off starts in the cycle that decided it.** `_wait` is worked out before
+  the branch runs, so the branch sets `_wait` as well as `G_LOGIN_WAIT`. Leaving it at
+  `IBCP_LOGIN_POLL_INTERVAL` would log the other client out a second time a few
+  seconds later and only then wait.
+- **The probe is the verdict, not the logout's answer.** The call is answered before
+  the competing hold is gone, and a gateway that refuses the call can still have
+  dropped the client. So neither the HTTP code nor the status flag ends the branch,
+  and both are still reported, because a 401 here is the open question about whether
+  `logout` needs the session cookie.
+- **A competing session is not a refused password.** The branch never sets
+  `G_LOGIN_FAILED`, so a hold that clears can log in on the same cycle, and it spends
+  neither `G_RECOVERY_ATTEMPTS` nor `G_UNANSWERING`: this state gets an actuator, not
+  a rung against a limit.
+
 ## Recycling a gateway that stopped answering
 
 `_ibcp_note_unanswering` is the other actuator, and the only one that ends a process
@@ -472,7 +517,7 @@ apart: `NOT_ANSWERING` once is a start in progress, `NOT_ANSWERING` for
 | `NOT_ANSWERING` | not serving HTTP | `G_UNANSWERING` | restart after the limit |
 | `EDGE_ERROR` | answering, IB is not | `G_RECOVERY_ATTEMPTS` | the ladder, never a restart |
 | `NO_SESSION` | answering, logged out | neither | login pacing |
-| `COMPETING` | answering, blocked | neither | `plan/06` |
+| `COMPETING` | answering, blocked | neither | the logout, then revival or handshake |
 
 - **The limit is in cycles, not seconds.** One knob stays right at either poll
   interval, and the arithmetic cannot disagree with itself about which interval

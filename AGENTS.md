@@ -104,6 +104,8 @@ docker run -d -p 15000:5000 -e TERM=xterm -e IB_TIMEZONE="America/New York" \
 | `IBCP_CURL_TIMEOUT` | `30` |
 | `IBCP_STATUS_RETRIES` | `2` |
 | `IBCP_REAUTH_WAIT` | `15` |
+| `IBCP_LOGOUT_ON_COMPETING` | `true`; `off` leaves a competing session alone |
+| `IBCP_COMPETING_WAIT` | `5` |
 | `IBCP_RECOVERY_LIMIT` | `3` |
 | `IBCP_UNRESPONSIVE_LIMIT` | `3` |
 | `IBCP_LOGIN_JAR` | `../java/ibcp-login.jar` next to `scripts/` |
@@ -119,8 +121,8 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
   `sleep`, and `_sleep` waits on a pid rather than with a bare `wait`.
 - A body-less POST needs `Content-Length: 0`; a POST with a body must not declare
   it, and must not use `-G`.
-- Never follow a redirect out of `/sso/Dispatcher` or `/v1/portal/*`: that chain
-  ends in a logout for a client that is not a browser.
+- Never follow a redirect out of `/sso/Dispatcher`, `/v1/portal/*`, or
+  `/v1/api/logout`: that chain ends in a logout for a client that is not a browser.
 - The gateway can only load a config file inside `$IBCP_DIR`; a path outside the
   tree, or a symlink to one, dies at startup.
 - Read pids with `$(cat file 2>/dev/null)`, never `$(<file 2>/dev/null)`.
@@ -137,6 +139,10 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
   recycle a healthy JVM straight through an IB outage.
 - Revival, then login, then a restart, in that order. A restart destroys the
   upstream session `reauthenticate` needs, and `G_LOGIN_FAILED` gates logins only.
+- A competing session is cleared by `POST /v1/api/logout`, which disconnects
+  whoever else holds that login: that is deliberate, so `IBCP_LOGOUT_ON_COMPETING=off`
+  turns it off, and a clear that did not work backs off for
+  `IBCP_LOGIN_RETRY_INTERVAL` instead of spending another login.
 - `auth/status` is the probe; `tickle` only contributes the countdown. Its two
   fields are top level and read with `sed`, which is exactly what
   `iserver.authStatus` is not, so do not move the probe there.

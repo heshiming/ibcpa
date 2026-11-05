@@ -29,6 +29,14 @@ IBCP_STATUS_RETRIES="${IBCP_STATUS_RETRIES:-2}"
 # A revival is accepted before IB has actually put the session back, so the
 # probe that decides whether it worked has to wait first.
 IBCP_REAUTH_WAIT="${IBCP_REAUTH_WAIT:-15}"
+# A competing session is cleared by logging out the client that holds it, which
+# disconnects whoever that is: another gateway, another terminal, or an operator's
+# own session on the same account. Set to off to leave the state alone, in which
+# case only a browser login can clear it and the cycle says so and backs off.
+IBCP_LOGOUT_ON_COMPETING="${IBCP_LOGOUT_ON_COMPETING:-true}"
+# As with a revival: the logout is answered before the competing hold is gone, so
+# the probe that decides whether clearing worked has to wait first.
+IBCP_COMPETING_WAIT="${IBCP_COMPETING_WAIT:-5}"
 # Failed recovery cycles one gateway gets before it is recycled. A cycle costs one
 # revival, so this bounds how long a session stays broken, not how many passwords
 # get spent.
