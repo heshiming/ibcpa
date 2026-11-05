@@ -187,10 +187,19 @@ function _maintenance_cycle {
                 # plan/06 adds the logout that does.
                 _ibcp_mark_unusable ;;
             NOT_ANSWERING)
-                # plan/04 owns the counter here and the restart it triggers. The
-                # short interval applies even to a blocked login, so that counter
-                # keeps a predictable clock.
+                # The bound on a JVM that answers nothing. A kill is required here,
+                # unlike the dead-pid exit above: _run_ibcp only ever starts a
+                # gateway, so a living JVM being replaced would keep the listen port
+                # and every restart after it would fail to bind. The short interval
+                # applies even to a blocked login, so the counter keeps a predictable
+                # clock.
                 _ibcp_mark_unusable
+                _rc=0
+                _ibcp_note_unanswering || _rc=$?
+                if [ "$_rc" = 1 ]; then
+                    _kill_ibcp
+                    return 1
+                fi
                 _wait="$IBCP_LOGIN_POLL_INTERVAL" ;;
             *)
                 # NOT_AUTHENTICATED, NOT_CONNECTED, EDGE_ERROR and anything newer:

@@ -246,10 +246,11 @@ The load-bearing details:
 
 ## Maintenance and supervision
 
-`_maintenance_cycle` is the whole supervisor. It returns 1 in two cases and
-`_run_ibcp` starts another gateway each time: the pid is gone, or the ladder below
-is out of rungs. `_kill_ibcp` precedes the second, since `_run_ibcp` only ever
-*starts* a gateway and a JVM being replaced still holds `listenPort`.
+`_maintenance_cycle` is the whole supervisor. It returns 1 in three cases and
+`_run_ibcp` starts another gateway each time: the pid is gone, the ladder below is
+out of rungs, or the gateway went `IBCP_UNRESPONSIVE_LIMIT` cycles without answering
+at all. `_kill_ibcp` precedes the last two, since `_run_ibcp` only ever *starts* a
+gateway and a JVM being replaced still holds `listenPort`.
 
 ```
         ┌───────────────────────── one cycle ──────────────────────────┐
@@ -267,8 +268,9 @@ is out of rungs. `_kill_ibcp` precedes the second, since `_run_ibcp` only ever
         │       wait whatever that login outcome asked for             │
         ├── COMPETING → report, wait ──────────────────────────────────┤
         │       (plan/06 adds the logout that clears it)               │
-        ├── NOT_ANSWERING → report, ───────────────────────────────────┤
-        │       wait IBCP_LOGIN_POLL_INTERVAL  (plan/04 counts it)     │
+        ├── NOT_ANSWERING → report, count it ──────────────────────────┤
+        │   ├─ IBCP_UNRESPONSIVE_LIMIT reached → _kill_ibcp, return 1  │
+        │   └─ otherwise wait IBCP_LOGIN_POLL_INTERVAL ────────────────┤
         └── any other state → report, then _ibcp_recover:              │
                 │  revival accepted? probe again                       │
                 ├─ session back → ready, wait ─────────────────────────┤
@@ -281,8 +283,8 @@ is out of rungs. `_kill_ibcp` precedes the second, since `_run_ibcp` only ever
 "Report" is `_ibcp_mark_unusable`: state, HTTP code, curl exit code, never the body.
 
 - **Why the loop is not just a pid check.** A gateway can be alive and useless:
-  logged out, `connected:false`, or blocked by a competing session. A wedged but
-  living JVM is still not detected (see `plan/04`).
+  logged out, `connected:false`, blocked by a competing session, or serving no HTTP
+  at all. The first three get a report and a rung; only the last one ends the process.
 - **The probe runs even while `G_LOGIN_FAILED` is set.** Skipping it used to block
   the credential-free revival too, and meant a browser login by an operator was
   never noticed.
@@ -293,12 +295,16 @@ is out of rungs. `_kill_ibcp` precedes the second, since `_run_ibcp` only ever
   sleeps it. `_ibcp_wait_interval` alone reads `G_LOGIN_FAILED` and `G_LOGIN_WAIT`:
   logins `IBCP_LOGIN_POLL_INTERVAL`, a healthy session `IBCP_SESSION_POLL_INTERVAL`,
   a refusal `IBCP_LOGIN_RETRY_INTERVAL`. `NOT_ANSWERING` takes the short one even
-  with logins blocked, so `plan/04`'s counter keeps a predictable clock.
+  with logins blocked, so the unresponsive counter keeps a predictable clock: three
+  cycles at `IBCP_LOGIN_POLL_INTERVAL` is 15s of no answers, and the same three at
+  `IBCP_SESSION_POLL_INTERVAL` is 3 minutes.
 - **`G_READY_REPORTED` makes "gateway is ready" an edge:** one line per recovery,
   none during a healthy hour.
-- **The counters count one gateway, not one container.** `G_UNANSWERING` is kept
-  apart from `G_RECOVERY_ATTEMPTS` so a wedged JVM reads differently from an IB
-  refusal.
+- **The counters count one gateway, not one container.** Both reset when a session
+  is confirmed working and again when `_run_ibcp` starts a replacement, so a slow
+  start on a cold container cannot accumulate across restarts. `G_UNANSWERING` is
+  kept apart from `G_RECOVERY_ATTEMPTS` so a wedged JVM reads differently from an IB
+  refusal, and only the unresponsive one can fire on a gateway that never answered.
 - **The body of a probe is never logged.** It carries `userInfo` and the session id.
 
 ### The probe
@@ -348,7 +354,7 @@ into the URL and empty the body.
 | `G_RESPONSE` | `_run_ibcp` (a `mktemp` file) | where every curl writes its body, so bodies stay out of the log and out of argv |
 | `G_READY_REPORTED` | `_ibcp_mark_ready`, `_ibcp_mark_not_ready` | "ready" was logged for this session, so the line is an edge and not a status |
 | `G_RECOVERY_ATTEMPTS` | `_ibcp_recover`, `_ibcp_mark_ready` | failed rungs spent on this gateway, bounded by `IBCP_RECOVERY_LIMIT` |
-| `G_UNANSWERING` | `_ibcp_mark_ready` (nothing counts it yet) | consecutive cycles with no answer; `plan/04` adds the counting and the limit |
+| `G_UNANSWERING` | `_ibcp_note_unanswering`, `_ibcp_mark_ready`, `_run_ibcp` | consecutive cycles with no answer at all, bounded by `IBCP_UNRESPONSIVE_LIMIT` |
 | `G_LOGIN_FAILED` | `_check_login_args`, `_login_ibcp` | account-level stop: probe and login are both skipped |
 | `G_LOGIN_WAIT` | `_login_ibcp` | how long the last login outcome asked the loop to wait |
 | `G_HTTP_CODE`, `G_PROBE_RC`, `G_PROBE_CODE`, `G_PROBE_STATE` | `_ibcp_probe` | the last probe, human-readable and machine-readable twins |
@@ -402,6 +408,40 @@ Rules for anyone adding a rung:
   ever carries the digest from step 4 of the handshake it stays in the shell's memory
   and never in a file, because it is a bearer credential. A restart clears it.
 
+## Recycling a gateway that stopped answering
+
+`_ibcp_note_unanswering` is the other actuator, and the only one that ends a process
+without the session being at fault. A living JVM that stopped serving HTTP is
+indistinguishable from one that is still starting, so the bound is what tells them
+apart: `NOT_ANSWERING` once is a start in progress, `NOT_ANSWERING` for
+`IBCP_UNRESPONSIVE_LIMIT` cycles is a JVM to replace.
+
+| Probe state | Gateway | Counts toward | Outcome |
+|---|---|---|---|
+| `NOT_ANSWERING` | not serving HTTP | `G_UNANSWERING` | restart after the limit |
+| `EDGE_ERROR` | answering, IB is not | `G_RECOVERY_ATTEMPTS` | the ladder, never a restart |
+| `NO_SESSION` | answering, logged out | neither | login pacing |
+| `COMPETING` | answering, blocked | neither | `plan/06` |
+
+- **The limit is in cycles, not seconds.** One knob stays right at either poll
+  interval, and the arithmetic cannot disagree with itself about which interval
+  applies.
+- **An IB outage never recycles the gateway.** 500 and 503 mean the gateway answered,
+  which is all liveness asks, so counting them would restart a healthy JVM through an
+  outage and destroy the session on the far side of that restart. "Not answering" and
+  "IB refused" are deliberately different log lines.
+- **The kill before the return is not optional.** `_run_ibcp` only ever starts a
+  gateway, which is right after a dead pid and wrong after a wedge: the old JVM holds
+  `listenPort`, so the replacement fails to bind and the loop spins. `_kill_ibcp` is
+  reused for its TERM, 10s grace, KILL sequence and for clearing `IBG_PID`, which is
+  what stops `_cleanup_ibcp` killing twice on exit.
+- **A frozen JVM is killed, not thawed.** No supported IB state looks like a
+  `SIGSTOP`ed process, and `_kill_ibcp` already has a KILL fallback for a JVM that
+  ignores TERM.
+- **Nothing caps the recycles per container yet.** A JVM that wedges every ten
+  minutes restarts forever; the cap question is settled alongside the login caps in
+  `plan/09`.
+
 ## Signals, waits, and shutdown
 
 ```
@@ -452,7 +492,9 @@ docker stop → SIGTERM to PID 1 (manager.sh)
   `IBCP_COOKIE_JAR`.
 - **The gateway only loads a real config file inside `$IBCP_DIR`.** See
   [Config rendering](#config-rendering).
-- **Supervision is pid-only**, so a wedged but living JVM goes unnoticed.
+- **A pid check proves nothing about HTTP**, so a wedged but living JVM looks
+  healthy. `G_UNANSWERING` is what bounds it; see
+  [Recycling a gateway that stopped answering](#recycling-a-gateway-that-stopped-answering).
 - **`_info`/`_succeeded`/`_err` are `printf '%b'`**, so call sites pass their own
   `\n`, every escape is interpreted, and working `tput`/terminfo data is needed,
   which is why the container sets `TERM=xterm`.

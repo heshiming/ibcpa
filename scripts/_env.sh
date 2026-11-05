@@ -28,6 +28,11 @@ IBCP_REAUTH_WAIT="${IBCP_REAUTH_WAIT:-15}"
 # revival, so this bounds how long a session stays broken, not how many passwords
 # get spent.
 IBCP_RECOVERY_LIMIT="${IBCP_RECOVERY_LIMIT:-3}"
+# Consecutive cycles that got no answer at all before the gateway is recycled.
+# Counted in cycles rather than seconds, so the bound is the same whether the loop
+# is polling at the login interval or the session interval, and no second knob can
+# disagree about which one applies.
+IBCP_UNRESPONSIVE_LIMIT="${IBCP_UNRESPONSIVE_LIMIT:-3}"
 # IB logs a gateway in with an SRP handshake, which is big integer and RSA
 # arithmetic rather than bash, so it lives in java/ibcp-login.jar (java/build.sh
 # builds it) and runs on the same JRE the gateway already needs.

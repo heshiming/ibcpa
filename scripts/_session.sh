@@ -21,8 +21,8 @@ G_SESSION_COOKIE=''
 G_READY_REPORTED=''
 # Failed rungs spent on this gateway, bounded by IBCP_RECOVERY_LIMIT.
 G_RECOVERY_ATTEMPTS=0
-# Cycles that got no answer at all. plan/04 counts and caps them; kept apart from
-# the rungs above so a wedged JVM reads differently from an IB refusal.
+# Cycles that got no answer at all, bounded by IBCP_UNRESPONSIVE_LIMIT. Kept apart
+# from the rungs above so a wedged JVM reads differently from an IB refusal.
 G_UNANSWERING=0
 
 
@@ -296,4 +296,25 @@ function _ibcp_recover {
     _info "• reviving the session did not help, logging in ...\n"
     _login_ibcp
     return 1
+}
+
+
+function _ibcp_note_unanswering {
+    # A living JVM that stopped serving HTTP is indistinguishable from one that is
+    # still starting, so the bound is what tells the two apart: a gateway that never
+    # answers within IBCP_UNRESPONSIVE_LIMIT cycles is recycled the way a dead pid
+    # is. Only probe state NOT_ANSWERING counts here. An EDGE_ERROR is a gateway that
+    # answers while IB does not, and a 401 is a healthy gateway with nothing logged
+    # in; recycling either would recycle straight through an IB outage.
+    #
+    # Returns 1 once the limit is reached, which is the caller's signal to tear the
+    # gateway down. Never sleeps, so the waiting stays in the cycle where a docker
+    # stop can interrupt it.
+    G_UNANSWERING=$((G_UNANSWERING + 1))
+    if [ "$G_UNANSWERING" -ge "$IBCP_UNRESPONSIVE_LIMIT" ]; then
+        _err "• IB Client Portal has not answered for $G_UNANSWERING checks, will restart it ...\n"
+        return 1
+    fi
+    _info "• gateway is not answering at $IBCP_URL yet ($G_UNANSWERING of $IBCP_UNRESPONSIVE_LIMIT) ...\n"
+    return 0
 }
