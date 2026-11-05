@@ -12,7 +12,9 @@ downloads the gateway, starts it, logs it in, and keeps the session up.
   downloaded and unpacked at container start, not baked into the image.
 - The gateway config is rendered at startup, so the config files that ship
   inside `$IBCP_DIR/root` are unused.
-- No CI, tests, lint, or dependency manifest lives here.
+- No CI, dependency manifest, or unit framework lives here. `support/` is a
+  host-only harness that fakes the gateway; nothing in it ships in the image,
+  and nothing in it is sourced by `scripts/` in either direction.
 
 **How the manager, login, and the maintenance loop work, and why each rule
 below exists: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).** Rationale for the
@@ -36,6 +38,7 @@ dockerfile              two stages on debian:bookworm-slim
 build.sh                buildx for linux/arm64 and linux/amd64
 docs/HOW_IT_WORKS.md    manager, login, maintenance: how and why
 plan/                   ranked notes on the session machinery
+support/                host-only harness: fake gateway, scenarios, log assertions
 ```
 
 `ibcp-login.jar` is a build product and is not committed, so whatever assembles
@@ -43,10 +46,19 @@ the image has to build it first.
 
 ## Commands
 
-The only check available:
+The checks available:
 
 ```bash
-bash -n scripts/manager.sh              # all of them: for f in scripts/*.sh; do bash -n "$f"; done
+support/lint.sh                         # bash -n over scripts/*.sh and support/*.sh
+bash -n scripts/manager.sh              # one file at a time
+```
+
+The session machinery is state transitions IB will not reproduce on demand, so
+they are driven against a fake gateway with a scripted scenario, on the host's
+`python3`, with no credentials, JVM, docker, or sudo:
+
+```bash
+support/run_case.sh happy 20            # NAME [SECONDS]: prints PASS, exits 0
 ```
 
 ```bash

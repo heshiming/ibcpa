@@ -1,0 +1,10 @@
+# IB stops considering the session usable while the process keeps running. The
+# revival is the only thing that runs: no password is spent, so no login line.
+must: gateway session is not usable (NOT_AUTHENTICATED
+must: reviving the session with reauthenticate
+must: the session was revived without logging in
+must: session is authenticated, gateway is ready
+must-not: logging in as
+must-not: recovery attempts failed
+must-not: not-a-real-password
+must-not: IB_PASSWORD

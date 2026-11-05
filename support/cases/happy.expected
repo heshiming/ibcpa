@@ -1,0 +1,8 @@
+# Nothing is wrong, so the loop says ready once and then nothing at all.
+must: session is authenticated, gateway is ready
+must: session s1 expires in
+must-not: gateway session is not usable
+must-not: logging in as
+must-not: reviving the session
+must-not: not-a-real-password
+must-not: IB_PASSWORD

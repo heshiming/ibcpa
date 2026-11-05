@@ -1,0 +1,8 @@
+{
+  "name": "unresponsive-recycles",
+  "steps": [
+    { "ticks": 2 },
+    { "ticks": 8, "close": true },
+    { "ticks": 9999 }
+  ]
+}

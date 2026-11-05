@@ -1,0 +1,11 @@
+# A JVM that accepts the connection and answers nothing is indistinguishable
+# from one that is still starting, until the bound is reached. Then it is
+# replaced, and the session it was holding is not what the recycle is about.
+must: gateway session is not usable (NOT_ANSWERING
+must: gateway is not answering at
+must: has not answered for 3 checks, will restart it
+must: stopping IB Client Portal
+must: session is authenticated, gateway is ready
+must-not: logging in as
+must-not: not-a-real-password
+must-not: IB_PASSWORD

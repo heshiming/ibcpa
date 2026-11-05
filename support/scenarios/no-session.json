@@ -1,0 +1,7 @@
+{
+  "name": "no-session",
+  "steps": [
+    { "ticks": 2 },
+    { "ticks": 9999, "status": [401, null] }
+  ]
+}

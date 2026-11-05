@@ -1,0 +1,14 @@
+{
+  "name": "refresh-before-expiry",
+  "steps": [
+    { "ticks": 9999,
+      "tickle": [200, {"status": "success", "session": "s1", "ssoExpires": 60000}] }
+  ],
+  "rules": [
+    { "on": "reauthenticate",
+      "answer": [200, {"status": true}],
+      "set": {
+        "tickle": [200, {"status": "success", "session": "s2", "ssoExpires": 2700000}]
+      } }
+  ]
+}

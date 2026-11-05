@@ -1,0 +1,9 @@
+# Another client holds the login. The logout is what clears it, and after that
+# the revival is enough, so no password is spent.
+must: gateway session is not usable (COMPETING
+must: a competing session holds the login, logging out first
+must: session is authenticated, gateway is ready
+must-not: the competing session is still there
+must-not: logging in as
+must-not: not-a-real-password
+must-not: IB_PASSWORD

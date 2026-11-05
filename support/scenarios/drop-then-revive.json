@@ -1,0 +1,16 @@
+{
+  "name": "drop-then-revive",
+  "steps": [
+    { "ticks": 3 },
+    { "ticks": 9999,
+      "status": [200, {"authenticated": false, "connected": false, "competing": false}] }
+  ],
+  "rules": [
+    { "on": "reauthenticate",
+      "answer": [200, {"status": true}],
+      "set": {
+        "status": [200, {"authenticated": true, "connected": true, "competing": false}],
+        "tickle": [200, {"status": "success", "session": "s2", "ssoExpires": 2700000}]
+      } }
+  ]
+}

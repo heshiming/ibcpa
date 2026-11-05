@@ -1,0 +1,9 @@
+# IB's 401 means there is nothing to revive, so the handshake runs, and a
+# refusal is the one outcome that stops further handshakes for a while.
+must: gateway session is not usable (NO_SESSION
+must: logging in as devuser
+must-once: login was refused for devuser
+must: to avoid locking the account
+must-not: revived without logging in
+must-not: not-a-real-password
+must-not: IB_PASSWORD

@@ -1,0 +1,7 @@
+{
+  "name": "edge-503",
+  "steps": [
+    { "ticks": 2 },
+    { "ticks": 9999, "code": 503 }
+  ]
+}

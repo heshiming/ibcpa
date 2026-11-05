@@ -1,0 +1,13 @@
+# 503 from IB's edge is a session problem in a transport costume, so it goes to
+# the ladder rather than to the unresponsive counter, and the gateway survives.
+must: gateway session is not usable (EDGE_ERROR, http 503
+must: reviving the session with reauthenticate
+must: reauthenticate was not accepted (HTTP 503)
+must: reviving the session did not help, logging in
+must: login accepted
+must: session is authenticated, gateway is ready
+must-not: has not answered for
+must-not: recovery attempts failed
+must-not: stopping IB Client Portal
+must-not: not-a-real-password
+must-not: IB_PASSWORD

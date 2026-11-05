@@ -19,6 +19,7 @@ numbers move.
 - [Clearing a competing session](#clearing-a-competing-session)
 - [Recycling a gateway that stopped answering](#recycling-a-gateway-that-stopped-answering)
 - [Signals, waits, and shutdown](#signals-waits-and-shutdown)
+- [Driving the loop without IB](#driving-the-loop-without-ib)
 - [Gotchas, with the reason for each](#gotchas-with-the-reason-for-each)
 
 ## Startup
@@ -62,6 +63,7 @@ names at call time, so `_session.sh` may call `_ibcp_request` even though
 | `scripts/_run_ibcp.sh` | conf rendering, process start/stop, login, maintenance loop, cleanup |
 | `java/…/IbcpLogin.java` | the SRP handshake and everything IB's login page does |
 | `java/build.sh` | the jar, pinned to bytecode 1.8 so a JRE is enough |
+| `support/` | the host-only harness: fake gateway, scenarios, log assertions |
 
 `_wait_for_pid` and `repl` in `_utils.sh` are unused scaffolding.
 `_wait_for_pid` waits for a file rather than a pid and breaks on paths with
@@ -566,6 +568,44 @@ docker stop → SIGTERM to PID 1 (manager.sh)
   stop after its first line without ever polling.
 - `_kill_ibcp` and the pidfile loop in `_run_socat.sh` use a plain `sleep`: they
   are shutdown and startup paths, where holding a trap for ten seconds is fine.
+
+## Driving the loop without IB
+
+IB's edge will not drop a session on demand, and driving it live burns real
+login attempts and waits on real token lifetimes, so the transitions are driven
+against stubs instead. `support/run_case.sh NAME [SECONDS]` starts
+`support/fake_gateway.py` (stdlib `http.server`, the five endpoints the loop
+calls plus a control API), runs `support/drive.sh`, waits, kills both, and
+checks the log against `cases/NAME.expected`.
+
+| Piece | Stands in for | What stays real |
+|---|---|---|
+| `fake_gateway.py` | the gateway's HTTP face | the loop's own `curl`, timeouts, and codes |
+| `bin/run.sh` (a `sleep` loop, built in `$TMPDIR`) | the gateway process | `_ibcp_is_running`, `_kill_ibcp`, the recycle |
+| `fake_login.sh` | `java -jar ibcp-login.jar` | stdin credentials, exit codes 0/1/2/3 |
+| `drive.sh` | `manager.sh` | everything in `_run_ibcp` and the loop |
+
+- **`drive.sh` sources the libraries instead of running `manager.sh`**, which
+  keeps the timezone `sudo`, the proxy, and the download out of the case. It
+  sets `IBCP_PORT=off`, so no proxy is needed.
+- **A scenario is a timeline of polls, not a clock.** `steps` advance one per
+  `auth/status` call and the last one lasts forever; `hang`, `close`, and `code`
+  make a gateway that never replies, drops the connection, or answers 500/503.
+  `rules` answer one endpoint and rewrite what the others answer, which is how a
+  revival or a logout can have a consequence.
+- **Cases are quick because the intervals are small, never because a wait was
+  removed.** `drive.sh` sets every `IBCP_*_INTERVAL` to a second or two and
+  every wait stays `_sleep`, so `docker stop` behavior is the same as in the
+  container.
+- **Every case asserts the password never reached the log**, because that is the
+  rule that is easiest to regress: `must-not: not-a-real-password`.
+- **Nothing here reaches the image.** `dockerfile` copies `scripts/` and the jar
+  only, `python3` is deliberately not installed in it, and no case writes inside
+  the repo, so `git status` stays clean after a run.
+- **What the stubs cannot show:** whether IB accepts the digests the real helper
+  produces, whether `ssoExpires` means what it is assumed to, a genuinely frozen
+  JVM (`SIGSTOP` against a live gateway is that check), and anything about
+  socat's forwarding, since the fake never sees the proxy.
 
 ## Gotchas, with the reason for each
 

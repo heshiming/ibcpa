@@ -1,0 +1,19 @@
+{
+  "name": "competing",
+  "steps": [
+    { "ticks": 2 },
+    { "ticks": 9999,
+      "status": [200, {"authenticated": true, "connected": true, "competing": true}] }
+  ],
+  "rules": [
+    { "on": "logout",
+      "answer": [200, {"status": true}],
+      "set": { "status": [200, {"authenticated": true, "connected": true, "competing": false}] } },
+    { "on": "reauthenticate",
+      "answer": [200, {"status": true}],
+      "set": {
+        "status": [200, {"authenticated": true, "connected": true, "competing": false}],
+        "tickle": [200, {"status": "success", "session": "s2", "ssoExpires": 2700000}]
+      } }
+  ]
+}

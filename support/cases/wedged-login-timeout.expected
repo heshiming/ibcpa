@@ -1,0 +1,9 @@
+# A login helper that never comes back is not a refusal: nothing was answered,
+# so nothing about the account is known and no cooldown is owed. The loop has to
+# come back and look again on its own.
+must: logging in as devuser
+must: login did not complete (login helper exit 3)
+must-not: login was refused
+must-not: to avoid locking the account
+must-not: not-a-real-password
+must-not: IB_PASSWORD
