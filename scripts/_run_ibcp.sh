@@ -190,14 +190,12 @@ function _maintenance_cycle {
                 # auth/status says authenticated right up to the cycle where it
                 # stops saying it. The countdown turns that drop into an event with
                 # a time on it, and the revival is the same call the ladder uses,
-                # so nothing here spends a credential. A refresh that fails is not
-                # an incident: the next probe reports the real state and the ladder
-                # takes over from there.
+                # so nothing here spends a credential. The act measures itself: a
+                # revival that leaves the lifetime where it was is asked once and
+                # then retired, because a call repeated every poll that changes
+                # nothing is log noise over a session that is working fine.
                 _ibcp_session_deadline
-                if _ibcp_refresh_due; then
-                    _info "• refreshing the session ahead of expiry ...\n"
-                    _ibcp_reauthenticate
-                fi
+                _ibcp_refresh_session
                 # Ready is also the only moment "the gateway answers and the
                 # published port does not" means the proxy rather than the
                 # session, so the forward is looked at here and nowhere else.
@@ -412,6 +410,10 @@ MSG="---------------------------------------------------
         G_UNANSWERING=0
         G_SESSION_COOKIE=''
         G_SSO_EXPIRES_AT=''
+        G_SSO_SECONDS_LEFT=''
         G_SESSION_ID=''
+        # A replacement gateway is a new session to measure, so the verdict about
+        # whether a revival extends anything gets another chance to be wrong.
+        G_REFRESH_INEFFECTIVE=''
     done
 }

@@ -121,7 +121,7 @@ reads as false.
 
 | Probe state | What the cycle does |
 |---|---|
-| `AUTHENTICATED` | ready, and revived early if `tickle` says the token is close to expiring |
+| `AUTHENTICATED` | ready, and revived early if `tickle` says the token is close to expiring; the revival is measured, and a measured no-op is not asked again |
 | `NO_SESSION` | the handshake, unless the login pacing says stop |
 | `COMPETING` | log out the client holding the login, then revive |
 | any other answer | revive, and log in if that fails |
@@ -171,7 +171,7 @@ check cannot see: a JVM that is alive and serving nothing.
 | `IBCP_REAUTH_WAIT` | `15` | session | 02 |
 | `IBCP_RECOVERY_LIMIT` | `3` | session | 03 |
 | `IBCP_UNRESPONSIVE_LIMIT` | `3` | session | 04 |
-| `IBCP_SESSION_REFRESH_AHEAD` | `900` | session | 05 |
+| `IBCP_SESSION_REFRESH_AHEAD` | `120`, must sit inside the lifetime it anticipates; `0` never | session | 05 |
 | `IBCP_LOGOUT_ON_COMPETING` | `true`; `off` leaves a competing session alone | run | 06 |
 | `IBCP_COMPETING_WAIT` | `5` | session | 06 |
 | `IBCP_PROXY_LIMIT` | `3`, proxy restarts before the port is given up on; `0` never | session | 08 |
@@ -179,6 +179,7 @@ check cannot see: a JVM that is alive and serving nothing.
 | `IBCP_LOGIN_RETRY_MAX` | `7200`, the longest one refusal can make the loop wait | session | 09 |
 | `IBCP_LOGIN_MAX_ATTEMPTS` | `5`, refusals before automated login stops; `0` never | session | 09 |
 | `IBCP_2FA_RETRY_INTERVAL` | `3600`, after a password IB accepted but cannot use yet | session | 09 |
+| `IBCP_LOG_TIMESTAMPS` | `true`; `off` drops the time from every message | `_utils.sh` | |
 | `IBCP_HEALTH_FILE` | `/tmp/ibcpa.state` | session writes, `health.sh` reads | 10 |
 | `IBCP_HEALTH_MAX_AGE` | `180`, how stale that file may get | `health.sh` | 10 |
 
@@ -187,6 +188,12 @@ check cannot see: a JVM that is alive and serving nothing.
   so they are how long a session stays broken and how fast a wedged JVM is
   replaced, and `IBCP_LOGIN_MAX_ATTEMPTS` sits under IB's own lockout counter, so
   raising it trades a lockout for a slower stop.
+- `IBCP_SESSION_REFRESH_AHEAD` has to be smaller than the lifetime it anticipates.
+  A live gateway runs the SSO token down in about ten minutes, so a fifteen minute
+  margin made every ready cycle due: a revival asked every poll, none of them
+  moving the countdown, and a log that read like a session in trouble. The default
+  is two polls; `_ibcp_refresh_session` measures the ask and retires it if the
+  lifetime did not grow.
 - `IBCP_HEALTH_MAX_AGE` is three `IBCP_SESSION_POLL_INTERVAL` cycles. Changing one
   without the other makes the healthcheck page over two lost polls.
 - A cycle can wait as long as a login cooldown, which is only bearable because
@@ -209,7 +216,13 @@ Each one has bitten before; docs/HOW_IT_WORKS.md has the mechanics.
   tree, or a symlink to one, dies at startup.
 - Read pids with `$(cat file 2>/dev/null)`, never `$(<file 2>/dev/null)`.
 - `_info`/`_succeeded`/`_err` are `printf '%b'`, so call sites pass their own
-  `\n` and need working terminfo data.
+  `\n` and need working terminfo data. Each one stamps the message with the time
+  and only the first line of it, so a message that wants its continuation lines
+  unstamped is one call with `\n` in it, not several calls.
+- The ahead-of-expiry revival is measured against the lifetime it was asked to
+  stretch, and a measured no-op is retired for that gateway. Do not retire
+  anything else on that evidence: the ladder's revival is the same call on a
+  session that has actually dropped, and that one still runs every cycle.
 - Keep `$IBCP_ARGS` unquoted: `"$IBCP_EXEC" $IBCP_ARGS`.
 - `_maintenance_cycle` writes the state file on every branch, before the wait, so
   a stopped loop goes stale instead of reporting the last good reading forever.

@@ -1,17 +1,34 @@
+function _log_stamp {
+    # The time a message was written, on the first line of it and nowhere else.
+    # The gateway writes its own lines to the same stream without one, and docker
+    # only stamps what it is given, so an unstamped line cannot be placed next to
+    # a stamped one. Continuation lines are deliberately left alone: they are
+    # indented because they belong to the line above, and two stamps would read
+    # as two events. Decoration is not a message either, so the rules the startup
+    # banners draw are the one thing that goes without a time.
+    if [ "${IBCP_LOG_TIMESTAMPS:-true}" = off ]; then
+        return 0
+    fi
+    case "$1" in
+        -*) return 0 ;;
+    esac
+    printf '%s ' "$(date '+%Y-%m-%d %H:%M:%S')"
+}
+
 function _info {
     local _po="${*//$'\n'/$'\n'$(tput setaf 6)}"
-    printf '%b' "$(tput setaf 6)$_po$(tput setaf 7)"
+    printf '%b' "$(_log_stamp "$*")$(tput setaf 6)$_po$(tput setaf 7)"
 }
 
 function _succeeded {
     local _po="${*//$'\n'/$'\n'$(tput setaf 2)}"
-    printf '%b' "$(tput setaf 2)$_po$(tput setaf 7)"
+    printf '%b' "$(_log_stamp "$*")$(tput setaf 2)$_po$(tput setaf 7)"
 }
 
 function _err {
     #printf "$*" >&2
     local _po="${*//$'\n'/$'\n'$(tput setaf 1)}"
-    printf '%b' "$(tput setaf 1)$_po$(tput setaf 7)"
+    printf '%b' "$(_log_stamp "$*")$(tput setaf 1)$_po$(tput setaf 7)"
 }
 
 # Not for the supervising path, which waits only with _sleep: this one waits with

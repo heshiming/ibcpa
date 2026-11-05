@@ -58,7 +58,7 @@ names at call time, so `_session.sh` may call `_ibcp_request` even though
 |---|---|
 | `scripts/manager.sh` | timezone, sourcing, start socat, install retries, hand off to `_run_ibcp` |
 | `scripts/_env.sh` | every default in the repo, and `$IBCP_SCRIPT_DIR` used to find the jar |
-| `scripts/_utils.sh` | `_info`/`_succeeded`/`_err`, `_sleep`, `_kill_process_tree` |
+| `scripts/_utils.sh` | `_info`/`_succeeded`/`_err` and the time stamp on them, `_sleep`, `_kill_process_tree` |
 | `scripts/_session.sh` | the status probe, its classification, the credential-free revival, the competing-session logout, the recovery ladder, and the login pacing |
 | `scripts/_run_socat.sh` | the published port, started and restarted under `start-stop-daemon` |
 | `scripts/_install_ibcp.sh` | download, verify, unpack the gateway |
@@ -342,7 +342,7 @@ gateway and a JVM being replaced still holds `listenPort`.
         │  _wait unset: a branch that knows better sets it             │
         │                                                              │
         ├── AUTHENTICATED → ready once, read the countdown ────────────┤
-        │   ├─ under IBCP_SESSION_REFRESH_AHEAD left → revive, wait    │
+        │   ├─ under IBCP_SESSION_REFRESH_AHEAD left → revive, measure  │
         │   ├─ is the published port still forwarding? restart it      │
         │   └─ otherwise wait IBCP_SESSION_POLL_INTERVAL ──────────────┤
         ├── NO_SESSION → report, _login_ibcp unless logins are blocked─┤
@@ -380,8 +380,9 @@ gateway and a JVM being replaced still holds `listenPort`.
 - **A ready session is revived before its token runs out.** `tickle` reports how
   much lifetime the SSO token has left, and under `IBCP_SESSION_REFRESH_AHEAD` of
   it the ready branch spends that revival while the session still works, so the
-  drop becomes a scheduled event rather than the next poll's surprise. No
-  countdown, no action: see
+  drop becomes a scheduled event rather than the next poll's surprise. The ask is
+  measured against the lifetime it was meant to stretch, and a revival that left
+  it where it was is not asked again. No countdown, no action: see
   [Refreshing before the session drops](#refreshing-before-the-session-drops).
 - **One wait per cycle, read in one place.** A branch that knows what the next
   poll is for sets `_wait`; the rest get it from `_ibcp_wait_interval` at the
@@ -522,8 +523,11 @@ The ladder repairs a session that is already broken. `_ibcp_session_deadline` is
 what makes the break predictable instead: `POST /v1/api/tickle` answers with
 `ssoExpires`, how much lifetime the SSO token still has, and the ready branch
 turns that into a deadline on its own clock. Under `IBCP_SESSION_REFRESH_AHEAD`
-seconds of lifetime left it spends `_ibcp_reauthenticate` on a session that still
-works, which is the same call rung one uses and costs the same nothing.
+seconds of lifetime left, `_ibcp_refresh_session` spends `_ibcp_reauthenticate`
+on a session that still works, which is the same call rung one uses and costs the
+same nothing. It then reads the lifetime again and compares, because a call that
+does not extend anything is not a refresh, and an ask that is not a refresh does
+not get repeated every poll.
 
 | Field | Where it sits in the body | Read by | Why |
 |---|---|---|---|
@@ -538,13 +542,28 @@ works, which is the same call rung one uses and costs the same nothing.
   `tickle` that 401s or 5xxs, a curl that reaches nothing: all leave the deadline
   empty and the cycle waits like it did before this existed, so the ladder still
   discovers the drop. Nothing else reads the two globals.
-- **`ssoExpires` is a duration, not a moment.** The `tickle` body IBind, IB's
-  sibling web client, recorded from a live gateway carries a six-figure value
-  where an epoch in milliseconds would have eleven digits, so the deadline is
-  `now + ssoExpires`. Whether it counts down between
-  reads, and whether `reauthenticate` resets it, is `plan/05`'s measurement
-  against a live gateway; a reset means one refresh per lifetime, no reset means
-  one ask per ready cycle, which spends nothing but log lines.
+- **`ssoExpires` is a duration, and it counts down between reads.** The `tickle`
+  body IBind, IB's sibling web client, recorded from a live gateway carries a
+  six-figure value where an epoch in milliseconds would have eleven digits, so the
+  deadline is `now + ssoExpires`. A live paper account settled the rest: the value
+  falls by exactly the seconds since the last read, the whole lifetime is about ten
+  minutes, and at the end of a window it re-anchors to a fresh one on its own.
+  Which is what the margin is for, and why it is small: a margin wider than the
+  whole countdown makes every ready cycle due.
+- **`reauthenticate` does not reset it, on the gateway that was measured.** The
+  revival was accepted every cycle for an hour and the lifetime moved exactly as
+  if it had been skipped. That is why the ask is measured rather than trusted, and
+  why the measurement reads the lifetime again in the same cycle instead of the
+  next one: a window re-anchoring at its own deadline ten minutes later must not be
+  credited to a call made now. A real extension returns a lifetime far larger than
+  the one it was asked for, which no clock drift explains away.
+- **A measured no-op is retired, not retried.** `_ibcp_refresh_session` sets
+  `G_REFRESH_INEFFECTIVE`, says so once, and `_ibcp_refresh_due` is false for the
+  rest of that gateway, so the steady-state log of a working session is the
+  countdown and nothing else. The verdict is thrown away when `_run_ibcp` starts a
+  replacement, which is a new session to measure. `refresh` in the state file
+  carries the verdict where an operator can read it, and the ladder's revival is
+  untouched: same call, different session, one that has actually dropped.
 - **`tickle` goes through `_ibcp_request` with no extra arguments**, which is what
   gives a body-less POST its `Content-Length: 0` without `-G`, and the cookie jar
   is what makes it answer 200 instead of 401. It is only ever called on a cycle
@@ -636,10 +655,10 @@ apart: `NOT_ANSWERING` once is a start in progress, `NOT_ANSWERING` for
 The cycle knows the truth every interval, so an operator asking "is it logged in
 right now?" gets a file rather than a log search. `_write_state_file` runs at the
 bottom of every branch, before the wait, writing `status`, `http`, `session`,
-`sso_expires_at`, `login_refusals`, `login_stopped`, `gateway_pid`, `proxy` and an
-`updated` epoch to `$IBCP_HEALTH_FILE.tmp` and moving it into place, so a reader
-never sees a half file. A write that fails is ignored: the cycle's job is the
-session, not the report.
+`sso_expires_at`, `login_refusals`, `login_stopped`, `gateway_pid`, `proxy`,
+`refresh` and an `updated` epoch to `$IBCP_HEALTH_FILE.tmp` and moving it into
+place, so a reader never sees a half file. A write that fails is ignored: the
+cycle's job is the session, not the report.
 
 - **Freshness before state.** `scripts/health.sh` fails on a file older than
   `IBCP_HEALTH_MAX_AGE` (three session polls) before it looks at `status`, because
@@ -752,6 +771,13 @@ checks the log against `cases/NAME.expected`.
 - **`_info`/`_succeeded`/`_err` are `printf '%b'`**, so call sites pass their own
   `\n`, every escape is interpreted, and working `tput`/terminfo data is needed,
   which is why the container sets `TERM=xterm`.
+- **Every message carries the time it was written**, stamped by `_log_stamp` on
+  its first line only: continuation lines belong to the line above them, and the
+  rules the startup banners draw are decoration rather than news. The gateway
+  writes to the same stream with no time on its lines and docker stamps only what
+  it is asked to, so an unstamped line cannot be placed next to a stamped one.
+  `IBCP_LOG_TIMESTAMPS=off` removes it; `health.sh` never sees any of this, since
+  it sources nothing.
 - **`$(<file 2>/dev/null)` expands to nothing in bash 5.2** even when the file is
   readable, so a pid read that way looks like a failed start. Use
   `$(cat file 2>/dev/null)`.

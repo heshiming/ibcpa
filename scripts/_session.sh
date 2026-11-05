@@ -31,6 +31,13 @@ G_UNANSWERING=0
 # than a setup that is broken: the ladder then discovers drops as usual.
 G_SSO_EXPIRES_AT=''
 G_SESSION_ID=''
+# What the last tickle said the lifetime was, in seconds. The deadline above is
+# anchored to this clock at the moment of the read, so it cannot say whether a
+# call moved anything: only the lifetime IB reported can.
+G_SSO_SECONDS_LEFT=''
+# True once a refresh has been measured to leave that lifetime where it was,
+# which retires the ask for this gateway rather than repeating it every poll.
+G_REFRESH_INEFFECTIVE=''
 # Login pacing, kept apart on purpose: only IB refusing the credentials counts
 # toward the cap, because only that can lock the account. They live in the
 # supervising shell, not in the gateway, so a recycle cannot reset them and a
@@ -337,6 +344,7 @@ function _ibcp_session_deadline {
     # Cleared before the call, so nothing downstream can act on a countdown left
     # over from a session that has since been replaced.
     G_SSO_EXPIRES_AT=''
+    G_SSO_SECONDS_LEFT=''
     G_SESSION_ID=''
 
     _code=$(_ibcp_request POST /v1/api/tickle)
@@ -360,8 +368,9 @@ function _ibcp_session_deadline {
     # ssoExpires is a duration, not a moment: the tickle body IBind recorded from a
     # live gateway carries a six-figure value where an epoch in milliseconds would
     # have eleven digits. So the deadline is dated from the clock at the read.
-    G_SSO_EXPIRES_AT=$(( $(date +%s) + _ms / 1000 ))
-    _info "• session ${G_SESSION_ID:-unknown} expires in $(( _ms / 1000 ))s\n"
+    G_SSO_SECONDS_LEFT=$(( _ms / 1000 ))
+    G_SSO_EXPIRES_AT=$(( $(date +%s) + G_SSO_SECONDS_LEFT ))
+    _info "• session ${G_SESSION_ID:-unknown} expires in ${G_SSO_SECONDS_LEFT}s\n"
     return 0
 }
 
@@ -369,9 +378,54 @@ function _ibcp_session_deadline {
 function _ibcp_refresh_due {
     # No deadline is not the same as due: a gateway that reports no expiry leaves
     # discovery to the ladder. The margin is the whole point, since acting at the
-    # deadline itself is acting on a token that is already gone.
-    [ -n "$G_SSO_EXPIRES_AT" ] && \
-        [ "$G_SSO_EXPIRES_AT" -le $(( $(date +%s) + IBCP_SESSION_REFRESH_AHEAD )) ]
+    # deadline itself is acting on a token that is already gone, and it has to sit
+    # inside the lifetime it anticipates: a margin wider than the whole countdown
+    # makes every ready cycle due, which is a revival asked every poll.
+    [ -n "$G_SSO_EXPIRES_AT" ] || return 1
+    if [ "$G_REFRESH_INEFFECTIVE" = true ]; then
+        return 1
+    fi
+    [ "$G_SSO_EXPIRES_AT" -le $(( $(date +%s) + IBCP_SESSION_REFRESH_AHEAD )) ]
+}
+
+
+function _ibcp_refresh_session {
+    # The one act the countdown can ask for, and the measurement of whether it
+    # bought anything. Over a live paper account the lifetime ran down to under a
+    # minute again and again for an hour, and the revival was accepted every single
+    # cycle without once moving it: the next read was the previous reading less the
+    # seconds since it. A call that changes nothing is not a refresh, so the first
+    # one is measured against the lifetime it was asked to stretch, and a result
+    # showing no gain retires the ask for this gateway and says so once.
+    #
+    # The lifetime is read again here rather than next cycle so the comparison is
+    # about this call: a window re-anchoring at its own deadline ten minutes later
+    # must not be credited to a call made now. Nothing is lost by asking twice
+    # either way, since a refresh that worked returns a lifetime far larger than
+    # the one it was asked for, and no clock drift explains that away.
+    local _asked=''
+
+    if ! _ibcp_refresh_due; then
+        return 0
+    fi
+
+    _info "• refreshing the session ahead of expiry (${G_SSO_SECONDS_LEFT}s of lifetime left) ...\n"
+    _asked="$G_SSO_SECONDS_LEFT"
+    _ibcp_reauthenticate
+    _ibcp_session_deadline
+
+    if [ -z "$G_SSO_SECONDS_LEFT" ]; then
+        # No second reading, so nothing was measured and the ask stays allowed. A
+        # revival that took the session with it lands here too, and the next probe
+        # reports that in full.
+        return 0
+    fi
+    if [ "$G_SSO_SECONDS_LEFT" -le "$_asked" ]; then
+        G_REFRESH_INEFFECTIVE=true
+        _err "• reauthenticate was accepted but the lifetime did not grow: ${_asked}s before, ${G_SSO_SECONDS_LEFT}s after,\n"
+        _err "  so ahead-of-expiry refreshing stops for this gateway and a real drop is left to the ladder.\n"
+    fi
+    return 0
 }
 
 
@@ -630,6 +684,21 @@ function _ibcp_check_proxy {
 }
 
 
+function _ibcp_refresh_state_text {
+    # How the ahead-of-expiry refresh stands, since "why has nothing been revived"
+    # is a question with three answers and the log only holds one of them.
+    if [ "$IBCP_SESSION_REFRESH_AHEAD" -le 0 ]; then
+        printf '%s\n' 'off'
+        return 0
+    fi
+    if [ "$G_REFRESH_INEFFECTIVE" = true ]; then
+        printf '%s\n' 'ineffective'
+        return 0
+    fi
+    printf '%s\n' 'armed'
+}
+
+
 function _write_state_file {
     # Publish what this cycle knows, so "is it logged in right now?" is a file
     # read rather than a log search. Through a temp name and moved, so a
@@ -655,5 +724,6 @@ function _write_state_file {
         printf 'login_stopped=%s\n'  "$_stopped"
         printf 'gateway_pid=%s\n'    "$IBG_PID"
         printf 'proxy=%s\n'          "$G_PROXY_STATE"
+        printf 'refresh=%s\n'        "$(_ibcp_refresh_state_text)"
     } >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$IBCP_HEALTH_FILE"
 }

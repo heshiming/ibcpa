@@ -1,0 +1,10 @@
+{
+  "name": "refresh-no-gain",
+  "steps": [
+    { "ticks": 9999,
+      "tickle": [200, {"status": "success", "session": "s1", "ssoExpires": 60000}] }
+  ],
+  "rules": [
+    { "on": "reauthenticate", "answer": [200, {"status": true}] }
+  ]
+}

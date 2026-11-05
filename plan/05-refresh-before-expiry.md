@@ -1,6 +1,7 @@
 # 05. Refresh before the session drops
 
-**Done.** `89b85c6`. Where every item stands: [README](README.md).
+**Done.** `89b85c6`, and corrected against a live gateway an hour later. Where
+every item stands: [README](README.md).
 
 Rank 5 · P1 · Depends on: 02 · Diff: `scripts/_session.sh`, `scripts/_env.sh`
 
@@ -132,17 +133,73 @@ What the loop below still has to settle, in the order it matters:
   with reauthenticate` in the log until it is obvious. A gateway reporting a fixed
   lifetime is the third shape, and it never fires at all.
 
+## Finding: both questions, answered by an hour of a live paper account
+
+Both were settled by the loop's own log rather than by the two curl reads above.
+One gateway, `IBCP_SESSION_POLL_INTERVAL=60`, `IBCP_SESSION_REFRESH_AHEAD` at the
+900 default, an hour of a ready session:
+
+```
+• session c5e6… expires in 585s      • refreshing the session ahead of expiry ...
+• refreshing the session ahead of expiry ...
+• reviving the session with reauthenticate ...
+• session c5e6… expires in 508s      ← 77s of real time later, 77s poorer
+   … eight of those, to …
+• session c5e6… expires in 48s
+• session c5e6… expires in 579s      ← the window re-anchored, on its own
+```
+
+What that says:
+
+- **`ssoExpires` is remaining**, and the arithmetic as written is right: the value
+  falls by exactly the seconds since the previous read.
+- **The whole window is about ten minutes**, and at the end of one a fresh one
+  starts without anything being asked. So the session was never in the trouble
+  this item was written to avoid.
+- **`reauthenticate` does not reset it.** The revival was accepted, with a 2xx,
+  every single cycle for an hour, and never once moved the number. That is the
+  second shape above, and it is the one that was predicted to "spend nothing but
+  log lines": with a 900s margin against a 600s window, `remaining <= margin` was
+  true on every ready cycle, so the loop asked sixty times a minute-equivalent for
+  something that does nothing, and `reviving the session with reauthenticate`
+  appeared in a log where nothing was broken.
+
+Two changes followed, both in `_session.sh`:
+
+- **The margin has to sit inside the countdown it anticipates.**
+  `IBCP_SESSION_REFRESH_AHEAD` defaults to 120 now, two polls, which is the last
+  moment before a ten minute window's end that still leaves a cycle to spare.
+- **The ask measures itself.** `_ibcp_refresh_session` reads the lifetime again
+  immediately after the revival and compares it with the one the ask was made
+  against. No growth means `G_REFRESH_INEFFECTIVE`: said once, and
+  `_ibcp_refresh_due` is false for that gateway from then on. `refresh` in the
+  state file carries the verdict. The read is immediate rather than next cycle so
+  a window re-anchoring at its own deadline cannot be credited to the call; a real
+  extension returns a lifetime far larger than the one asked for.
+  `support/scenarios/refresh-no-gain.json` is the shape the live gateway showed
+  (`reauthenticate` answers 200 and rewrites nothing), and it asserts the ask
+  happens exactly once. The existing `refresh-before-expiry` case is the shape
+  where it works, and there the ask stays armed.
+
+What is still open is *why* the window re-anchors unaided, which is item 12 in
+[README](README.md): the gateway ships an `SsoService.tickleSession` no shipped
+template configures, and a gateway that pings its own SSO session explains this log
+exactly. Either way the ladder is untouched: it is what a real drop gets.
+
 ## New knobs
 
 `scripts/_env.sh`:
 
 ```bash
-IBCP_SESSION_REFRESH_AHEAD="${IBCP_SESSION_REFRESH_AHEAD:-900}"
+IBCP_SESSION_REFRESH_AHEAD="${IBCP_SESSION_REFRESH_AHEAD:-120}"
 ```
 
-Refresh when under 15 minutes of lifetime, which is 15 poll intervals at the
-default `IBCP_SESSION_POLL_INTERVAL=60`, so the deadline is acted on well before
-it passes even if a couple of cycles fail.
+As written this was 900: refresh under 15 minutes of lifetime, 15 poll intervals
+at the default `IBCP_SESSION_POLL_INTERVAL=60`. That is what made the ask land on
+every ready cycle, because the window it anticipates is about ten minutes long,
+and a margin wider than the countdown is a deadline that is always inside the
+margin. 120 is two polls. `IBCP_SESSION_REFRESH_AHEAD=0` still turns the branch
+off entirely.
 
 ## Acceptance
 

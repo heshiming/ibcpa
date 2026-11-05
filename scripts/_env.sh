@@ -21,10 +21,14 @@ IBCP_COOKIE_JAR="${IBCP_COOKIE_JAR:-/tmp/ibcpa.cookies.txt}"
 IBCP_LOGIN_POLL_INTERVAL="${IBCP_LOGIN_POLL_INTERVAL:-5}"
 IBCP_SESSION_POLL_INTERVAL="${IBCP_SESSION_POLL_INTERVAL:-60}"
 # How much lifetime a ready session must still have before the cycle revives it
-# ahead of expiry. 15 minutes is 15 polls at the interval above, so the deadline
-# is acted on well before it passes even when a couple of cycles fail. Set to 0
-# to leave the ladder to discover the drop, which is what it is for.
-IBCP_SESSION_REFRESH_AHEAD="${IBCP_SESSION_REFRESH_AHEAD:-900}"
+# ahead of expiry. The margin has to sit inside the countdown it anticipates: a
+# live gateway runs the SSO lifetime down in about ten minutes, so fifteen minutes
+# made every ready cycle due, which is a revival spent every poll and a log full
+# of a call that changed nothing. Two polls at the interval above is the last
+# moment that still leaves a cycle to spare. A revival measured not to have
+# extended the session is not asked again either way; see _ibcp_refresh_session.
+# Set to 0 to leave the ladder to discover the drop, which is what it is for.
+IBCP_SESSION_REFRESH_AHEAD="${IBCP_SESSION_REFRESH_AHEAD:-120}"
 IBCP_LOGIN_RETRY_INTERVAL="${IBCP_LOGIN_RETRY_INTERVAL:-900}"
 # A refusal doubles the wait above, up to here, so the pacing grows without a
 # container ever going silent for good.
@@ -61,6 +65,12 @@ IBCP_RECOVERY_LIMIT="${IBCP_RECOVERY_LIMIT:-3}"
 # is polling at the login interval or the session interval, and no second knob can
 # disagree about which one applies.
 IBCP_UNRESPONSIVE_LIMIT="${IBCP_UNRESPONSIVE_LIMIT:-3}"
+# Every message from _info/_succeeded/_err carries the time it was written. The
+# gateway writes to the same stream without one and docker only stamps lines it is
+# asked to, so an unstamped line cannot be placed next to a stamped one. Set to
+# off to drop the stamp, which is what every log in this repo looked like before
+# there was one.
+IBCP_LOG_TIMESTAMPS="${IBCP_LOG_TIMESTAMPS:-true}"
 # What the last cycle knew, published for scripts/health.sh and for anyone who
 # wants the answer without reading logs. Not inside $IBCP_DIR: that tree belongs
 # to the gateway. The two defaults are repeated in health.sh, which sources

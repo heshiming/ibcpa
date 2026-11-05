@@ -65,6 +65,13 @@ what holds the session up. Needs the defaults, which means a `javap`, and then o
 live session long enough to watch a token age out under both settings. Nothing
 renders these keys today and `_generate_ibcp_conf` is where they would go.
 
+An hour of a live paper account leans that way on its own: the SSO lifetime ran
+down to under a minute, `reauthenticate` was accepted every cycle and never moved
+it, and at each end the window restarted itself at ~600s. Nothing in this repo
+asked for that renewal, and nothing stopped it. `plan/05` has the log. The
+`tickleSession` timer explains it without anything new being true; the check
+above is what would confirm it.
+
 ## Suggested execution order
 
 `01 → 07 (in parallel) → 02 → 03 → 04 → 05 → 06 → 08 → 09 → 10 → 11`
